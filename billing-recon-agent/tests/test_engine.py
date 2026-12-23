@@ -1,0 +1,131 @@
+from decimal import Decimal
+import pytest
+
+from recon import SAMPLE_CLOSES, ReconciliationPolicy, run_reconciliation_engine
+from recon.csv_loader import dataset_to_sample_csvs, load_close_from_csvs
+from recon.memo import generate_close_memo
+
+ZERO = Decimal("0.00")
+
+
+def test_jan_2026_detects_all_six_exception_categories():
+    ds = SAMPLE_CLOSES["jan-2026-messy"]
+    res = run_reconciliation_engine(ds, ReconciliationPolicy(fx_dust_tolerance=ZERO))
+
+    categories = {e.category for e in res.exceptions}
+    assert categories == {
+        "duplicate_gl_posting",
+        "payout_in_transit",
+        "billing_processor_sync_gap",
+        "unrecorded_refund_dispute",
+        "fee_and_fx_drift",
+        "fx_rounding_dust",
+        "unapplied_cash_ai_match",
+    }
+    assert res.fully_reconciled is False
+    assert res.open_exception_count == 7
+    assert res.expected_in_transit_clearing == Decimal("6602.50")
+
+
+def test_jan_2026_approving_all_exceptions_ties_every_gl_account_to_zero():
+    ds = SAMPLE_CLOSES["jan-2026-messy"]
+    initial = run_reconciliation_engine(ds, ReconciliationPolicy(fx_dust_tolerance=ZERO))
+    all_ids = [e.id for e in initial.exceptions]
+
+    final = run_reconciliation_engine(
+        ds, ReconciliationPolicy(fx_dust_tolerance=ZERO, approved_exception_ids=all_ids)
+    )
+
+    assert final.fully_reconciled is True
+    assert final.remaining_open_variance == ZERO
+    assert final.je_variance == ZERO
+    assert final.je_total_debits == final.je_total_credits
+    assert final.erp_post_approval_cash == final.stripe_and_wire_expected_cash == Decimal("131573.45")
+
+    gl_map = {g.account_code: g for g in final.gl_tie_outs}
+    for code, row in gl_map.items():
+        assert row.remaining_variance == ZERO, f"Account {code} did not tie: {row}"
+
+    # Verify exact expected closing balances on every account
+    assert gl_map["1050"].post_approval_balance == Decimal("6602.50")  # Exact Feb 2 payout in transit
+    assert gl_map["1200"].post_approval_balance == Decimal("143500.00")  # All 14 invoices cleared
+    assert gl_map["2200"].post_approval_balance == ZERO  # Unapplied wire cleared
+    assert gl_map["4900"].post_approval_balance == Decimal("1800.00")  # Chargeback principal
+    assert gl_map["5200"].post_approval_balance == Decimal("3322.30")  # All Stripe charge fees
+    assert gl_map["5210"].post_approval_balance == Decimal("15.00")  # Dispute fee
+    assert gl_map["6900"].post_approval_balance == Decimal("186.75")  # EUR spread + CAD dust
+
+
+def test_fx_dust_tolerance_auto_clears_minor_rounding():
+    ds = SAMPLE_CLOSES["feb-2026-routine"]
+
+    strict = run_reconciliation_engine(ds, ReconciliationPolicy(fx_dust_tolerance=ZERO))
+    assert strict.open_exception_count == 3
+    assert strict.auto_cleared_count == 0
+
+    tolerant = run_reconciliation_engine(ds, ReconciliationPolicy(fx_dust_tolerance=Decimal("5.00")))
+    assert tolerant.auto_cleared_count == 1
+    assert tolerant.open_exception_count == 2
+    assert tolerant.je_variance == ZERO
+
+    # Approving remaining 2 reconciles Feb 2026 cleanly to $0.00
+    remaining_ids = [e.id for e in tolerant.exceptions if e.status == "open"]
+    closed = run_reconciliation_engine(
+        ds,
+        ReconciliationPolicy(fx_dust_tolerance=Decimal("5.00"), approved_exception_ids=remaining_ids),
+    )
+    assert closed.fully_reconciled is True
+    gl_map = {g.account_code: g for g in closed.gl_tie_outs}
+    assert gl_map["1050"].post_approval_balance == Decimal("4110.25")
+    assert all(g.remaining_variance == ZERO for g in closed.gl_tie_outs)
+
+
+def test_mar_2026_clean_baseline_has_zero_false_positives():
+    ds = SAMPLE_CLOSES["mar-2026-clean"]
+    res = run_reconciliation_engine(ds, ReconciliationPolicy(fx_dust_tolerance=ZERO))
+
+    assert res.exceptions == []
+    assert res.open_exception_count == 0
+    assert res.remaining_open_variance == ZERO
+    assert res.fully_reconciled is True
+    assert all(g.remaining_variance == ZERO for g in res.gl_tie_outs)
+
+
+def test_ai_unapplied_wire_match_verifies_exact_sum():
+    ds = SAMPLE_CLOSES["jan-2026-messy"]
+    res = run_reconciliation_engine(ds)
+    ai_excs = [e for e in res.exceptions if e.category == "unapplied_cash_ai_match"]
+    assert len(ai_excs) == 1
+    ai = ai_excs[0].ai_triage
+    assert ai is not None
+    assert ai.matched_invoice_ids == ["CB-2026-1012", "CB-2026-1013"]
+    assert ai.deterministic_sum_verified is True
+    assert ai_excs[0].variance_impact == Decimal("14500.00")
+
+
+def test_csv_round_trip_matches_sample_close_identically():
+    orig = SAMPLE_CLOSES["jan-2026-messy"]
+    cb_csv, st_csv, gl_csv = dataset_to_sample_csvs(orig)
+    reloaded = load_close_from_csvs(
+        cb_csv,
+        st_csv,
+        gl_csv,
+        period_label=orig.period_label,
+        period_start=orig.period_start,
+        period_end=orig.period_end,
+    )
+
+    r1 = run_reconciliation_engine(orig)
+    r2 = run_reconciliation_engine(reloaded)
+    assert r1.total_detected_variance == r2.total_detected_variance
+    assert [e.id for e in r1.exceptions] == [e.id for e in r2.exceptions]
+
+
+def test_close_memo_renders_all_sections():
+    ds = SAMPLE_CLOSES["jan-2026-messy"]
+    res = run_reconciliation_engine(ds)
+    memo = generate_close_memo(ds, res)
+    assert "Month-End Order-to-Cash Reconciliation Sign-Off" in memo
+    assert "General Ledger 3-Way Account Tie-Out" in memo
+    assert "Exception Disposition Log" in memo
+    assert "Controller Audit Trail" in memo

@@ -1,0 +1,764 @@
+from __future__ import annotations
+
+from calendar import monthrange
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
+
+from .models import (
+    AllocatedObligation,
+    Asc606Result,
+    ContractExtraction,
+    ControllerOverrides,
+    GaapFlag,
+    JournalEntryLine,
+    MonthlyWaterfallRow,
+    PerformanceObligation,
+    TieOutCheck,
+)
+
+PENNY = Decimal("0.01")
+ZERO = Decimal("0.00")
+
+
+def q2(value: Decimal) -> Decimal:
+    return value.quantize(PENNY, rounding=ROUND_HALF_UP)
+
+
+def month_key(d: date) -> str:
+    return f"{d.year:04d}-{d.month:02d}"
+
+
+def iter_months(start: date, end: date) -> list[tuple[int, int]]:
+    months: list[tuple[int, int]] = []
+    y, m = start.year, start.month
+    while (y, m) <= (end.year, end.month):
+        months.append((y, m))
+        if m == 12:
+            y += 1
+            m = 1
+        else:
+            m += 1
+    return months
+
+
+def active_days_in_month(year: int, month: int, start: date, end: date) -> int:
+    m_start = date(year, month, 1)
+    m_end = date(year, month, monthrange(year, month)[1])
+    overlap_start = max(start, m_start)
+    overlap_end = min(end, m_end)
+    if overlap_end < overlap_start:
+        return 0
+    return (overlap_end - overlap_start).days + 1
+
+
+def prorate_amount(
+    total_amount: Decimal,
+    start: date,
+    end: date,
+    method: str,
+) -> dict[str, Decimal]:
+    """Deterministic monthly revenue proration with exact penny tie-out in the final period."""
+    total_amount = q2(total_amount)
+    if total_amount == ZERO:
+        return {}
+
+    months = iter_months(start, end)
+    if not months:
+        return {}
+
+    schedule: dict[str, Decimal] = {}
+    if method == "equal_monthly":
+        count = len(months)
+        running = ZERO
+        for idx, (y, m) in enumerate(months):
+            key = f"{y:04d}-{m:02d}"
+            if idx == count - 1:
+                amt = q2(total_amount - running)
+            else:
+                amt = q2(total_amount / Decimal(count))
+                running += amt
+            schedule[key] = amt
+        return schedule
+
+    # Exact daily proration: active_days / total_days
+    total_days = (end - start).days + 1
+    if total_days <= 0:
+        return {month_key(start): total_amount}
+
+    running = ZERO
+    for idx, (y, m) in enumerate(months):
+        key = f"{y:04d}-{m:02d}"
+        if idx == len(months) - 1:
+            amt = q2(total_amount - running)
+        else:
+            days = active_days_in_month(y, m, start, end)
+            amt = q2(total_amount * Decimal(days) / Decimal(total_days))
+            running += amt
+        schedule[key] = amt
+    return schedule
+
+
+def _revenue_account_for(pob: AllocatedObligation) -> tuple[str, str]:
+    if pob.pob_type == "partner_hardware" and not pob.is_principal:
+        return ("4300", "Net Agent Commission Revenue")
+    if pob.pob_type in ("hardware", "partner_hardware"):
+        return ("4200", "Hardware Revenue")
+    if pob.pob_type == "services":
+        return ("4100", "Professional Services Revenue")
+    return ("4000", "SaaS Subscription Revenue")
+
+
+def _effective_is_principal(
+    pob: PerformanceObligation,
+    overrides: ControllerOverrides,
+    audit_trail: list[str],
+) -> bool:
+    pa = pob.principal_agent
+    if not pa.applicable:
+        return True
+
+    # Apply indicator-level overrides if supplied
+    ind_ov = overrides.principal_indicator_overrides.get(pob.id)
+    if ind_ov:
+        p1 = ind_ov.get("primary_fulfillment_responsibility", pa.primary_fulfillment_responsibility)
+        p2 = ind_ov.get("inventory_risk", pa.inventory_risk)
+        p3 = ind_ov.get("pricing_discretion", pa.pricing_discretion)
+        score = int(p1) + int(p2) + int(p3)
+        computed = score >= 2
+        if computed != pa.is_principal:
+            audit_trail.append(
+                f"Controller updated ASC 606-10-55-39 control indicators for '{pob.name}' "
+                f"(score {score}/3) -> {'Principal (Gross)' if computed else 'Agent (Net)'}."
+            )
+    else:
+        computed = pa.is_principal
+
+    if pob.id in overrides.principal_override:
+        forced = overrides.principal_override[pob.id]
+        if forced != computed:
+            audit_trail.append(
+                f"Controller explicitly set '{pob.name}' judgment under ASC 606-10-55-37 to "
+                f"{'Principal (Gross)' if forced else 'Agent (Net)'} (overriding indicator score)."
+            )
+        else:
+            audit_trail.append(
+                f"Controller confirmed '{pob.name}' judgment under ASC 606-10-55-37: "
+                f"{'Principal (Gross)' if forced else 'Agent (Net)'}."
+            )
+        return forced
+    return computed
+
+
+def _collect_flags(
+    contract: ContractExtraction,
+    allocated: list[AllocatedObligation],
+    overrides: ControllerOverrides,
+    amendment_treatment: str | None,
+) -> list[GaapFlag]:
+    flags: list[GaapFlag] = []
+
+    # 1. Termination for convenience (ASC 606-10-25-11)
+    if contract.termination_for_convenience:
+        severity = "high" if contract.termination_refund_pro_rata else "medium"
+        notice = f"{contract.termination_notice_days}-day notice" if contract.termination_notice_days else "convenience"
+        flags.append(
+            GaapFlag(
+                code="TERM_FOR_CONVENIENCE",
+                severity=severity,
+                asc_reference="ASC 606-10-25-11",
+                title="Termination for Convenience Detected",
+                detail=(
+                    f"Contract permits {notice} termination"
+                    + (" with pro-rata refund of prepaid fees. " if contract.termination_refund_pro_rata else ". ")
+                    + "Evaluate whether enforceable contract term is truncated to the notice period (no substantive termination penalty)."
+                ),
+                source_quote=contract.termination_quote,
+                requires_controller_signoff=True,
+            )
+        )
+
+    # 2. Material right / renewal discount (ASC 606-10-55-42)
+    if contract.renewal_discount_pct is not None and contract.renewal_discount_pct >= Decimal("20"):
+        flags.append(
+            GaapFlag(
+                code="MATERIAL_RIGHT_RENEWAL",
+                severity="high",
+                asc_reference="ASC 606-10-55-42",
+                title=f"Potential Material Right ({contract.renewal_discount_pct}% Renewal Discount)",
+                detail=(
+                    "Discounted renewal option may represent a distinct material right requiring partial deferral of "
+                    "initial transaction price over the option period if incremental to discounts offered to similar customers."
+                ),
+                source_quote=contract.renewal_discount_quote,
+                requires_controller_signoff=True,
+            )
+        )
+
+    # 3. Variable consideration / SLA credits (ASC 606-10-32-5)
+    if contract.sla_credit_cap_pct is not None and contract.sla_credit_cap_pct > ZERO:
+        flags.append(
+            GaapFlag(
+                code="SLA_VARIABLE_CONSIDERATION",
+                severity="info",
+                asc_reference="ASC 606-10-32-5",
+                title=f"SLA Service Credit Cap ({contract.sla_credit_cap_pct}%)",
+                detail=(
+                    "Service-level uptime credits represent variable consideration. Constrain revenue only if historical "
+                    "experience indicates probable credit issuance."
+                ),
+                source_quote=contract.sla_quote,
+                requires_controller_signoff=False,
+            )
+        )
+
+    # 4. Non-distinct bundling flags (ASC 606-10-25-21)
+    for pob in contract.performance_obligations:
+        is_distinct = overrides.pob_distinct_overrides.get(pob.id, pob.distinct)
+        if not is_distinct:
+            flags.append(
+                GaapFlag(
+                    code="NON_DISTINCT_BUNDLED",
+                    severity="medium",
+                    asc_reference="ASC 606-10-25-21",
+                    title=f"Non-Distinct Obligation Bundled: {pob.name}",
+                    detail=(
+                        f"'{pob.name}' does not transfer a standalone benefit independent of the core SaaS platform and "
+                        "is combined into the primary subscription POB for ratable recognition."
+                    ),
+                    source_quote=pob.source_quote,
+                    requires_controller_signoff=True,
+                )
+            )
+        if pob.standalone_selling_price is None:
+            flags.append(
+                GaapFlag(
+                    code="SSP_MISSING",
+                    severity="high",
+                    asc_reference="ASC 606-10-32-33",
+                    title=f"Standalone Selling Price Missing: {pob.name}",
+                    detail="SSP was not directly observable; defaulted to contractual price pending Controller SSP study.",
+                    source_quote=pob.source_quote,
+                    requires_controller_signoff=True,
+                )
+            )
+
+    # 5. Principal vs. Agent flags (ASC 606-10-55-36)
+    for alloc in allocated:
+        orig = next((p for p in contract.performance_obligations if p.id == alloc.id), None)
+        if orig and orig.principal_agent.applicable:
+            flags.append(
+                GaapFlag(
+                    code="PRINCIPAL_VS_AGENT",
+                    severity="high",
+                    asc_reference="ASC 606-10-55-36",
+                    title=(
+                        f"Principal vs. Agent Evaluated: {orig.name} -> "
+                        f"{'Principal (Gross)' if alloc.is_principal else 'Agent (Net)'}"
+                    ),
+                    detail=(
+                        f"Gross customer charge ${alloc.gross_billed:,.2f}, OEM cost ${orig.principal_agent.partner_cost:,.2f}. "
+                        + (
+                            f"Recognized NET (${alloc.allocated_price:,.2f} commission); ${alloc.partner_payable:,.2f} recorded to Partner Payable."
+                            if not alloc.is_principal
+                            else f"Recognized GROSS (${alloc.allocated_price:,.2f} revenue); OEM cost recorded separately to COGS."
+                        )
+                    ),
+                    source_quote=orig.principal_agent.source_quote or orig.source_quote,
+                    requires_controller_signoff=True,
+                )
+            )
+
+    # 6. Contract Amendment / Modification flag (ASC 606-10-25-12 / 25-13)
+    if contract.amendment and amendment_treatment:
+        am = contract.amendment
+        labels = {
+            "separate_contract": ("ASC 606-10-25-12", "Separate Contract"),
+            "prospective": ("ASC 606-10-25-13(a)", "Prospective (Termination & New Contract)"),
+            "cumulative_catch_up": ("ASC 606-10-25-13(b)", "Cumulative Catch-Up"),
+        }
+        asc_ref, label = labels[amendment_treatment]
+        flags.append(
+            GaapFlag(
+                code="CONTRACT_MODIFICATION",
+                severity="high",
+                asc_reference=asc_ref,
+                title=f"Mid-Term Amendment Classified: {label}",
+                detail=(
+                    f"Effective {am.effective_date.isoformat()}: adds ${am.incremental_consideration:,.2f} "
+                    f"(SSP ${am.incremental_ssp:,.2f}), extending term through {am.new_end_date.isoformat()}."
+                ),
+                source_quote=am.source_quote,
+                requires_controller_signoff=True,
+            )
+        )
+
+    return flags
+
+
+def run_asc606_engine(
+    contract: ContractExtraction,
+    overrides: ControllerOverrides | None = None,
+) -> Asc606Result:
+    """Deterministic ASC 606 engine (exact Decimal penny math, zero LLM arithmetic)."""
+    ov = overrides or ControllerOverrides()
+    audit_trail: list[str] = [
+        f"Proration convention: {'Exact Daily' if ov.proration_method == 'exact_daily' else 'Equal Monthly'}."
+    ]
+    audit_trail.extend(ov.override_notes)
+
+    # Step 2: Combine non-distinct obligations into their parent POB
+    pob_map = {p.id: p for p in contract.performance_obligations}
+    distinct_pobs: list[PerformanceObligation] = []
+    bundled_by_target: dict[str, list[PerformanceObligation]] = {}
+
+    for p in contract.performance_obligations:
+        is_distinct = ov.pob_distinct_overrides.get(p.id, p.distinct)
+        if p.id in ov.pob_distinct_overrides and ov.pob_distinct_overrides[p.id] != p.distinct:
+            audit_trail.append(
+                f"Controller overrode '{p.name}' distinctness -> {'Distinct' if is_distinct else 'Non-Distinct (Bundled)'}."
+            )
+        if not is_distinct and p.bundle_into_pob_id and p.bundle_into_pob_id in pob_map:
+            bundled_by_target.setdefault(p.bundle_into_pob_id, []).append(p)
+        else:
+            distinct_pobs.append(p)
+
+    # Step 3 & Principal vs. Agent gross/net transaction price determination
+    effective_items: list[dict] = []
+    total_base_transaction_price = ZERO
+    total_ssp = ZERO
+    partner_passthrough_total = ZERO
+
+    for p in distinct_pobs:
+        bundled = bundled_by_target.get(p.id, [])
+        is_principal = _effective_is_principal(p, ov, audit_trail)
+
+        if p.principal_agent.applicable and not is_principal:
+            # Agent: only net commission enters transaction price & SSP
+            eff_price = p.principal_agent.net_commission
+            eff_ssp = eff_price
+            gross_billed = q2(p.principal_agent.gross_amount)
+            partner_payable = q2(p.principal_agent.partner_cost)
+            partner_cost = q2(p.principal_agent.partner_cost)
+            partner_passthrough_total += partner_payable
+        else:
+            bundled_price = sum((b.contract_price for b in bundled), ZERO)
+            bundled_ssp = sum(
+                ((b.standalone_selling_price if b.standalone_selling_price is not None else b.contract_price) for b in bundled),
+                ZERO,
+            )
+            eff_price = q2(p.contract_price + bundled_price)
+            base_ssp = p.standalone_selling_price if p.standalone_selling_price is not None else p.contract_price
+            eff_ssp = q2(base_ssp + bundled_ssp)
+            gross_billed = eff_price
+            partner_payable = ZERO
+            partner_cost = q2(p.principal_agent.partner_cost) if p.principal_agent.applicable else ZERO
+
+        total_base_transaction_price += eff_price
+        total_ssp += eff_ssp
+        effective_items.append(
+            {
+                "pob": p,
+                "bundled_names": [b.name for b in bundled],
+                "contract_price": eff_price,
+                "ssp": eff_ssp,
+                "is_principal": is_principal,
+                "gross_billed": gross_billed,
+                "partner_payable": partner_payable,
+                "partner_cost": partner_cost,
+            }
+        )
+
+    # Step 4: Relative SSP Allocation (with penny residual absorbed on largest / final distinct POB)
+    allocated: list[AllocatedObligation] = []
+    alloc_running = ZERO
+    for idx, item in enumerate(effective_items):
+        p: PerformanceObligation = item["pob"]
+        ssp: Decimal = item["ssp"]
+        weight = (ssp / total_ssp) if total_ssp > ZERO else Decimal("1")
+        if idx == len(effective_items) - 1:
+            alloc_price = q2(total_base_transaction_price - alloc_running)
+        else:
+            alloc_price = q2(total_base_transaction_price * weight)
+            alloc_running += alloc_price
+
+        allocated.append(
+            AllocatedObligation(
+                id=p.id,
+                name=p.name + (f" (+ {', '.join(item['bundled_names'])})" if item["bundled_names"] else ""),
+                pob_type=p.pob_type,
+                recognition_pattern=p.recognition_pattern,
+                start_date=p.start_date,
+                end_date=p.end_date,
+                delivery_date=p.delivery_date,
+                bundled_member_names=item["bundled_names"],
+                contract_price=item["contract_price"],
+                ssp=ssp,
+                ssp_weight_pct=q2(weight * Decimal("100")),
+                allocated_price=alloc_price,
+                is_principal=item["is_principal"],
+                gross_billed=item["gross_billed"],
+                partner_payable=item["partner_payable"],
+                partner_cost=item["partner_cost"],
+            )
+        )
+
+    # Step 5: Build per-POB monthly recognition schedules (handling Contract Amendments)
+    pob_schedules: dict[str, dict[str, Decimal]] = {}
+    catch_up_by_month: dict[str, Decimal] = {}
+    amendment_treatment: str | None = None
+    total_effective_tx_price = total_base_transaction_price
+
+    if contract.amendment:
+        am = contract.amendment
+        amendment_treatment = ov.amendment_treatment_override or am.default_treatment
+        if ov.amendment_treatment_override and ov.amendment_treatment_override != am.default_treatment:
+            audit_trail.append(
+                f"Controller overrode amendment classification from '{am.default_treatment}' to '{amendment_treatment}'."
+            )
+        total_effective_tx_price = q2(total_base_transaction_price + am.incremental_consideration)
+
+    for alloc in allocated:
+        if contract.amendment and contract.amendment.target_pob_id == alloc.id and amendment_treatment:
+            am = contract.amendment
+            mod_month = month_key(am.effective_date)
+
+            # Original schedule prior to modification
+            orig_sched = prorate_amount(alloc.allocated_price, alloc.start_date, alloc.end_date, ov.proration_method)
+            pre_mod_sched = {k: v for k, v in orig_sched.items() if k < mod_month}
+            recognized_pre_mod = sum(pre_mod_sched.values(), ZERO)
+
+            if amendment_treatment == "separate_contract":
+                # Keep original schedule intact; layer incremental consideration as separate POB over new window
+                inc_sched = prorate_amount(
+                    am.incremental_consideration, am.effective_date, am.new_end_date, ov.proration_method
+                )
+                combined = dict(orig_sched)
+                for k, v in inc_sched.items():
+                    combined[k] = q2(combined.get(k, ZERO) + v)
+                pob_schedules[alloc.id] = combined
+                alloc.allocated_price = q2(alloc.allocated_price + am.incremental_consideration)
+                alloc.end_date = max(alloc.end_date, am.new_end_date)
+
+            elif amendment_treatment == "prospective":
+                # ASC 606-10-25-13(a): remaining unrecognized + incremental blended prospectively
+                unrecognized_remaining = q2(alloc.allocated_price - recognized_pre_mod)
+                blended_pool = q2(unrecognized_remaining + am.incremental_consideration)
+                post_mod_sched = prorate_amount(blended_pool, am.effective_date, am.new_end_date, ov.proration_method)
+                combined = dict(pre_mod_sched)
+                combined.update(post_mod_sched)
+                pob_schedules[alloc.id] = combined
+                alloc.allocated_price = q2(alloc.allocated_price + am.incremental_consideration)
+                alloc.end_date = am.new_end_date
+
+            else:
+                # ASC 606-10-25-13(b): Cumulative catch-up based on updated total contract price over full term
+                updated_total = q2(alloc.allocated_price + am.incremental_consideration)
+                full_updated = prorate_amount(updated_total, alloc.start_date, am.new_end_date, ov.proration_method)
+                should_have_recognized_pre = sum((v for k, v in full_updated.items() if k < mod_month), ZERO)
+                catch_up = q2(should_have_recognized_pre - recognized_pre_mod)
+                catch_up_by_month[mod_month] = q2(catch_up_by_month.get(mod_month, ZERO) + catch_up)
+
+                combined = dict(pre_mod_sched)
+                for k, v in full_updated.items():
+                    if k >= mod_month:
+                        combined[k] = q2(v + catch_up) if k == mod_month else v
+                pob_schedules[alloc.id] = combined
+                alloc.allocated_price = updated_total
+                alloc.end_date = am.new_end_date
+        else:
+            if alloc.recognition_pattern == "point_in_time":
+                rec_date = alloc.delivery_date or alloc.start_date
+                pob_schedules[alloc.id] = {month_key(rec_date): alloc.allocated_price}
+            else:
+                pob_schedules[alloc.id] = prorate_amount(
+                    alloc.allocated_price, alloc.start_date, alloc.end_date, ov.proration_method
+                )
+
+    # Gather all active billing & recognition months
+    all_dates = [contract.contract_start, contract.contract_end]
+    for b in contract.billing_schedule:
+        all_dates.append(b.invoice_date)
+    if contract.amendment:
+        all_dates.extend([contract.amendment.billing_date, contract.amendment.new_end_date])
+    for alloc in allocated:
+        all_dates.extend([alloc.start_date, alloc.end_date])
+        if alloc.delivery_date:
+            all_dates.append(alloc.delivery_date)
+
+    timeline = [f"{y:04d}-{m:02d}" for y, m in iter_months(min(all_dates), max(all_dates))]
+
+    # Map billings by month (splitting out Agent partner pass-through payable when Agent applies)
+    rev_billings_by_month: dict[str, Decimal] = {}
+    passthrough_by_month: dict[str, Decimal] = {}
+    gross_customer_billings = ZERO
+
+    # Check if partner pass-through is treated as Agent or overridden to Principal
+    any_agent_passthrough = partner_passthrough_total > ZERO
+
+    for b in contract.billing_schedule:
+        mk = month_key(b.invoice_date)
+        gross_customer_billings += q2(b.amount)
+        pt = q2(b.partner_passthrough_amount) if any_agent_passthrough else ZERO
+        rev_part = q2(b.amount - pt)
+        rev_billings_by_month[mk] = q2(rev_billings_by_month.get(mk, ZERO) + rev_part)
+        passthrough_by_month[mk] = q2(passthrough_by_month.get(mk, ZERO) + pt)
+
+    if contract.amendment:
+        mk = month_key(contract.amendment.billing_date)
+        amt = q2(contract.amendment.incremental_consideration)
+        gross_customer_billings += amt
+        rev_billings_by_month[mk] = q2(rev_billings_by_month.get(mk, ZERO) + amt)
+
+    # Build monthly waterfall & balanced ERP Journal Entries
+    waterfall: list[MonthlyWaterfallRow] = []
+    journal_entries: list[JournalEntryLine] = []
+    net_balance = ZERO  # >0 = Deferred Revenue (Liability); <0 = Unbilled A/R (Contract Asset)
+    principal_cogs_total = ZERO
+
+    for mk in timeline:
+        opening = net_balance
+        rev_bill = rev_billings_by_month.get(mk, ZERO)
+        pt_bill = passthrough_by_month.get(mk, ZERO)
+        total_invoice = q2(rev_bill + pt_bill)
+
+        rec_by_pob = {alloc.id: pob_schedules.get(alloc.id, {}).get(mk, ZERO) for alloc in allocated}
+        total_rec = q2(sum(rec_by_pob.values(), ZERO))
+        catch_up = catch_up_by_month.get(mk, ZERO)
+
+        # Skip leading/trailing completely empty periods
+        if opening == ZERO and total_invoice == ZERO and total_rec == ZERO:
+            continue
+
+        ending = q2(opening + rev_bill - total_rec)
+        ending_asset = q2(-ending) if ending < ZERO else ZERO
+        ending_liability = ending if ending > ZERO else ZERO
+
+        waterfall.append(
+            MonthlyWaterfallRow(
+                period=mk,
+                opening_net_balance=opening,
+                billings_recognized_base=rev_bill,
+                partner_passthrough_billed=pt_bill,
+                recognized_by_pob=rec_by_pob,
+                total_recognized=total_rec,
+                catch_up_adjustment=catch_up,
+                ending_net_balance=ending,
+                ending_contract_asset=ending_asset,
+                ending_contract_liability=ending_liability,
+            )
+        )
+
+        # Journal Entries for Billing (under ASC 606-10-45 net contract position)
+        if total_invoice > ZERO:
+            journal_entries.append(
+                JournalEntryLine(
+                    period=mk,
+                    entry_type="Billing",
+                    account_code="1200",
+                    account_name="Accounts Receivable",
+                    debit=total_invoice,
+                    credit=ZERO,
+                    memo=f"Customer billing — {contract.customer_name}",
+                )
+            )
+            if pt_bill > ZERO:
+                journal_entries.append(
+                    JournalEntryLine(
+                        period=mk,
+                        entry_type="Billing",
+                        account_code="2150",
+                        account_name="Partner Payable (Agent Pass-Through)",
+                        debit=ZERO,
+                        credit=pt_bill,
+                        memo="Third-party OEM remittance payable (ASC 606 Agent net presentation)",
+                    )
+                )
+            if rev_bill > ZERO:
+                # Settle existing Contract Asset (Unbilled A/R) first, remainder to Deferred Revenue
+                unbilled_open = q2(-opening) if opening < ZERO else ZERO
+                clear_unbilled = min(rev_bill, unbilled_open)
+                to_deferred = q2(rev_bill - clear_unbilled)
+                if clear_unbilled > ZERO:
+                    journal_entries.append(
+                        JournalEntryLine(
+                            period=mk,
+                            entry_type="Billing",
+                            account_code="1250",
+                            account_name="Unbilled A/R (Contract Asset)",
+                            debit=ZERO,
+                            credit=clear_unbilled,
+                            memo="Reclassify billed portion of previously recognized ramp revenue",
+                        )
+                    )
+                if to_deferred > ZERO:
+                    journal_entries.append(
+                        JournalEntryLine(
+                            period=mk,
+                            entry_type="Billing",
+                            account_code="2300",
+                            account_name="Deferred Revenue (Contract Liability)",
+                            debit=ZERO,
+                            credit=to_deferred,
+                            memo="Defer upfront customer billing pending performance obligation satisfaction",
+                        )
+                    )
+
+        # Journal Entries for Revenue Recognition (handles positive or negative catch-up cleanly)
+        if total_rec != ZERO:
+            post_bill_balance = q2(opening + rev_bill)
+            entry_label = "RevRec + Catch-Up" if catch_up != ZERO else "Revenue Recognition"
+
+            if total_rec > ZERO:
+                # Draw down Deferred Revenue first; any excess creates Unbilled A/R (Contract Asset)
+                avail_deferred = post_bill_balance if post_bill_balance > ZERO else ZERO
+                from_deferred = min(total_rec, avail_deferred)
+                to_unbilled = q2(total_rec - from_deferred)
+
+                if from_deferred > ZERO:
+                    journal_entries.append(
+                        JournalEntryLine(
+                            period=mk,
+                            entry_type=entry_label,
+                            account_code="2300",
+                            account_name="Deferred Revenue (Contract Liability)",
+                            debit=from_deferred,
+                            credit=ZERO,
+                            memo=f"Recognize deferred revenue for {mk}",
+                        )
+                    )
+                if to_unbilled > ZERO:
+                    journal_entries.append(
+                        JournalEntryLine(
+                            period=mk,
+                            entry_type=entry_label,
+                            account_code="1250",
+                            account_name="Unbilled A/R (Contract Asset)",
+                            debit=to_unbilled,
+                            credit=ZERO,
+                            memo=f"Record Contract Asset where recognized revenue exceeds billings ({mk})",
+                        )
+                    )
+
+                for alloc in allocated:
+                    amt = rec_by_pob.get(alloc.id, ZERO)
+                    if amt > ZERO:
+                        acct_code, acct_name = _revenue_account_for(alloc)
+                        memo_text = (
+                            f"{alloc.name} — net commission recognized upon OEM shipment (ASC 606-10-55-38, {mk})"
+                            if (alloc.pob_type == "partner_hardware" and not alloc.is_principal)
+                            else f"{alloc.name} ({mk})"
+                        )
+                        journal_entries.append(
+                            JournalEntryLine(
+                                period=mk,
+                                entry_type=entry_label,
+                                account_code=acct_code,
+                                account_name=acct_name,
+                                debit=ZERO,
+                                credit=amt,
+                                memo=memo_text,
+                            )
+                        )
+                        # In Principal (Gross) mode, book matching COGS & OEM AP so gross margin ties identically to Agent mode
+                        if alloc.pob_type == "partner_hardware" and alloc.is_principal and alloc.partner_cost > ZERO:
+                            principal_cogs_total = q2(principal_cogs_total + alloc.partner_cost)
+                            gross_margin = q2(amt - alloc.partner_cost)
+                            journal_entries.append(
+                                JournalEntryLine(
+                                    period=mk,
+                                    entry_type="Cost of Revenue (COGS)",
+                                    account_code="5100",
+                                    account_name="Cost of Hardware Revenue (COGS)",
+                                    debit=alloc.partner_cost,
+                                    credit=ZERO,
+                                    memo=f"OEM hardware cost matching gross revenue — net gross margin ${gross_margin:,.2f} ({mk})",
+                                )
+                            )
+                            journal_entries.append(
+                                JournalEntryLine(
+                                    period=mk,
+                                    entry_type="Cost of Revenue (COGS)",
+                                    account_code="2000",
+                                    account_name="Accounts Payable — OEM Vendor",
+                                    debit=ZERO,
+                                    credit=alloc.partner_cost,
+                                    memo=f"Amount payable to OEM vendor for fulfilled hardware ({mk})",
+                                )
+                            )
+            else:
+                # Rare negative cumulative catch-up adjustment (ASC 606-10-25-13(b))
+                abs_rev = q2(-total_rec)
+                for alloc in allocated:
+                    amt = rec_by_pob.get(alloc.id, ZERO)
+                    if amt < ZERO:
+                        acct_code, acct_name = _revenue_account_for(alloc)
+                        journal_entries.append(
+                            JournalEntryLine(
+                                period=mk,
+                                entry_type=entry_label,
+                                account_code=acct_code,
+                                account_name=acct_name,
+                                debit=q2(-amt),
+                                credit=ZERO,
+                                memo=f"Cumulative catch-up adjustment — {alloc.name} ({mk})",
+                            )
+                        )
+                journal_entries.append(
+                    JournalEntryLine(
+                        period=mk,
+                        entry_type=entry_label,
+                        account_code="2300",
+                        account_name="Deferred Revenue (Contract Liability)",
+                        debit=ZERO,
+                        credit=abs_rev,
+                        memo=f"Deferred revenue adjustment for negative cumulative catch-up ({mk})",
+                    )
+                )
+
+        net_balance = ending
+
+    # Audit Tie-Out Checks
+    total_allocated = q2(sum((a.allocated_price for a in allocated), ZERO))
+    total_recognized = q2(sum((r.total_recognized for r in waterfall), ZERO))
+    total_rev_billings = q2(sum((r.billings_recognized_base for r in waterfall), ZERO))
+    final_ending = waterfall[-1].ending_net_balance if waterfall else ZERO
+    je_debits = q2(sum((j.debit for j in journal_entries), ZERO))
+    je_credits = q2(sum((j.credit for j in journal_entries), ZERO))
+
+    rev_variance = q2(total_recognized - total_allocated)
+    je_variance = q2(je_debits - je_credits)
+    # Exact tie-out: total recognized == total allocated, JEs balance, and ending balance == billings - recognized
+    balance_check = q2(total_rev_billings - total_recognized - final_ending)
+    passed = (rev_variance == ZERO) and (je_variance == ZERO) and (balance_check == ZERO)
+
+    tie_out = TieOutCheck(
+        total_allocated_revenue=total_allocated,
+        total_recognized_revenue=total_recognized,
+        total_revenue_billings=total_rev_billings,
+        final_ending_net_balance=final_ending,
+        journal_total_debits=je_debits,
+        journal_total_credits=je_credits,
+        revenue_variance=rev_variance,
+        je_variance=je_variance,
+        passed=passed,
+    )
+
+    flags = _collect_flags(contract, allocated, ov, amendment_treatment)
+
+    return Asc606Result(
+        contract_id=contract.contract_id,
+        customer_name=contract.customer_name,
+        contract_title=contract.contract_title,
+        proration_method=ov.proration_method,
+        effective_transaction_price=total_effective_tx_price,
+        gross_customer_billings=q2(gross_customer_billings),
+        partner_passthrough_total=q2(partner_passthrough_total),
+        principal_cogs_total=principal_cogs_total,
+        amendment_treatment_applied=amendment_treatment,
+        allocated_obligations=allocated,
+        waterfall=waterfall,
+        journal_entries=journal_entries,
+        flags=flags,
+        audit_trail=audit_trail,
+        tie_out=tie_out,
+    )
