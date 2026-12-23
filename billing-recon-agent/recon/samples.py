@@ -16,7 +16,7 @@ def _d(s: str) -> Decimal:
 JAN_2026_MESSY = CloseDataset(
     close_id="jan-2026-messy",
     period_label="Jan 2026",
-    scenario_label="Jan 2026 — Messy Multi-Currency & Disputes Close (6 Exceptions)",
+    scenario_label="Jan 2026 — Messy Multi-Currency & Disputes Close (7 Exceptions)",
     description=(
         "Full real-world SaaS close with duplicate payout posting, period-end cutoff in transit, "
         "Chargebee↔Stripe sync gap, unrecorded chargeback dispute, unbooked Stripe fees/EUR FX spread, "

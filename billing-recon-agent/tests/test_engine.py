@@ -129,3 +129,23 @@ def test_close_memo_renders_all_sections():
     assert "General Ledger 3-Way Account Tie-Out" in memo
     assert "Exception Disposition Log" in memo
     assert "Controller Audit Trail" in memo
+
+
+def test_unposted_settled_payout_is_detected_and_reconciled():
+    orig = SAMPLE_CLOSES["mar-2026-clean"]
+    # Simulate a missing bank feed deposit for settled payout po_202603_02 ($31,071.70)
+    missing_entries = [e for e in orig.erp_entries if e.entry_id != "JE-6003"]
+    ds = orig.model_copy(update={"erp_entries": missing_entries})
+
+    detected = run_reconciliation_engine(ds)
+    assert detected.fully_reconciled is False
+    assert len(detected.exceptions) == 1
+    assert detected.exceptions[0].category == "unposted_settled_payout"
+    assert detected.exceptions[0].variance_impact == Decimal("31071.70")
+
+    resolved = run_reconciliation_engine(
+        ds, ReconciliationPolicy(approved_exception_ids=[detected.exceptions[0].id])
+    )
+    assert resolved.fully_reconciled is True
+    assert resolved.je_variance == ZERO
+    assert all(g.remaining_variance == ZERO for g in resolved.gl_tie_outs)

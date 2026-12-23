@@ -196,6 +196,49 @@ def run_reconciliation_engine(
                 ],
             )
             exceptions.append(_apply_status(exc, policy, audit_trail))
+        elif expected_net > ZERO and posted_sum < expected_net:
+            shortfall = q(expected_net - posted_sum)
+            exc_id = f"missing-payout-{payout_id}"
+            exc = ReconciliationException(
+                id=exc_id,
+                category="unposted_settled_payout",
+                severity="high",
+                title=f"Unposted Settled Stripe Payout ({payout_id})",
+                summary=(
+                    f"Stripe settled payout {payout_id} for ${expected_net:,.2f} within the close period, "
+                    f"but ERP recorded ${posted_sum:,.2f} in 1000 Cash (missing ${shortfall:,.2f})."
+                ),
+                variance_impact=shortfall,
+                action_note=f"Post settled bank payout deposit for {payout_id} to reconcile 1000 Operating Cash and 1050 Clearing.",
+                evidence=ThreeWayEvidence(
+                    chargebee="Underlying customer invoices billed and closed.",
+                    stripe=f"Payout {payout_id} settled into bank for ${expected_net:,.2f} before {dataset.period_end}.",
+                    erp_gl=f"Posted ${posted_sum:,.2f} to 1000 Operating Cash (shortfall: ${shortfall:,.2f}).",
+                ),
+                proposed_je=[
+                    JournalEntryLine(
+                        exception_id=exc_id,
+                        entry_label="Record Missing Payout",
+                        posting_date=dataset.period_end,
+                        account_code="1000",
+                        account_name=ACCOUNT_NAMES["1000"],
+                        debit=shortfall,
+                        credit=ZERO,
+                        memo=f"Record unposted settled Stripe payout {payout_id} into Operating Cash",
+                    ),
+                    JournalEntryLine(
+                        exception_id=exc_id,
+                        entry_label="Record Missing Payout",
+                        posting_date=dataset.period_end,
+                        account_code="1050",
+                        account_name=ACCOUNT_NAMES["1050"],
+                        debit=ZERO,
+                        credit=shortfall,
+                        memo=f"Clear settled Stripe payout {payout_id} from 1050 Stripe Clearing",
+                    ),
+                ],
+            )
+            exceptions.append(_apply_status(exc, policy, audit_trail))
 
     # ------------------------------------------------------------------
     # 2. Period-End Payout in Transit / Cutoff

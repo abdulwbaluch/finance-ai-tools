@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 ExceptionCategory = Literal[
     "duplicate_gl_posting",
+    "unposted_settled_payout",
     "payout_in_transit",
     "billing_processor_sync_gap",
     "unrecorded_refund_dispute",

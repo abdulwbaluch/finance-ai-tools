@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 import os
 import pandas as pd
@@ -111,7 +111,7 @@ with st.sidebar:
                     bundle_into_pob_id="saas",
                     recognition_pattern="over_time",
                     start_date=c_start,
-                    end_date=min(c_end, date(c_start.year, min(12, c_start.month + 1), min(28, c_start.day))),
+                    end_date=min(c_end, c_start + timedelta(days=44)),
                     source_quote=f"Implementation & Onboarding: ${impl_price:,.2f}",
                 )
             )
