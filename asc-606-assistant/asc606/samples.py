@@ -17,7 +17,7 @@ SAMPLE_CONTRACTS: dict[str, ContractExtraction] = {
         contract_id="hybrid-bundle",
         scenario_label="Hybrid SaaS + Hardware + Onboarding (SSP)",
         customer_name="Acme Logistics Inc.",
-        contract_title="Order Form #OF-2026-104 — Platform, Edge Sensors & Onboarding",
+        contract_title="Order Form #OF-2026-104 - Platform, Edge Sensors & Onboarding",
         execution_date=date(2026, 1, 10),
         contract_start=date(2026, 1, 15),
         contract_end=date(2027, 1, 14),
@@ -109,7 +109,7 @@ Subscription Term: January 15, 2026 through January 14, 2027 (12 months, non-can
         contract_id="enterprise-ramp",
         scenario_label="24-Mo Enterprise Ramp (Unbilled A/R + GAAP Flags)",
         customer_name="Northstar BioLabs",
-        contract_title="Enterprise MSA & Order #NS-2026-08 — 2-Year Ramped SaaS",
+        contract_title="Enterprise MSA & Order #NS-2026-08 - 2-Year Ramped SaaS",
         execution_date=date(2025, 12, 20),
         contract_start=date(2026, 1, 1),
         contract_end=date(2027, 12, 31),
@@ -183,7 +183,7 @@ Customer: Northstar BioLabs | Term: January 1, 2026 – December 31, 2027 (24 mo
         contract_id="principal-agent",
         scenario_label="Principal vs. Agent (Gross vs. Net Hardware)",
         customer_name="Meridian Retail Group",
-        contract_title="Order #MRG-2026-31 — Analytics SaaS + OEM Drop-Ship Scanners",
+        contract_title="Order #MRG-2026-31 - Analytics SaaS + OEM Drop-Ship Scanners",
         execution_date=date(2026, 2, 20),
         contract_start=date(2026, 3, 1),
         contract_end=date(2027, 2, 28),
@@ -286,7 +286,7 @@ AMENDMENT #1 (Executed & Effective July 1, 2026)
    Effective July 1, 2026, Customer adds 50 additional Enterprise Seats (150 seats total) AND extends the entire subscription term by 6 months through June 30, 2027.
 2. INCREMENTAL CONSIDERATION VS. SSP
    Customer agrees to pay $80,000.00 incremental fees (invoiced July 1, 2026) for the 50 added seats and 6-month extension.
-   Note: Standalone Selling Price for 50 seats (12 mos) + 100-seat 6-month extension is $125,000.00 — incremental pricing is below SSP.""",
+   Note: Standalone Selling Price for 50 seats (12 mos) + 100-seat 6-month extension is $125,000.00 - incremental pricing is below SSP.""",
         performance_obligations=[
             PerformanceObligation(
                 id="core_saas",
@@ -319,7 +319,7 @@ AMENDMENT #1 (Executed & Effective July 1, 2026)
             incremental_ssp=Decimal("125000.00"),
             new_end_date=date(2027, 6, 30),
             billing_date=date(2026, 7, 1),
-            source_quote="Customer agrees to pay $80,000.00 incremental fees (invoiced July 1, 2026)... Standalone Selling Price... is $125,000.00 — incremental pricing is below SSP.",
+            source_quote="Customer agrees to pay $80,000.00 incremental fees (invoiced July 1, 2026)... Standalone Selling Price... is $125,000.00 - incremental pricing is below SSP.",
         ),
         citations=[
             SourceCitation(

@@ -7,10 +7,10 @@ def generate_close_memo(dataset: CloseDataset, result: ReconciliationResult) -> 
     status_str = (
         "RECONCILED ($0.00 variance)"
         if result.fully_reconciled
-        else f"OPEN — ${result.remaining_open_variance:,.2f} remaining ({result.open_exception_count} open)"
+        else f"OPEN - ${result.remaining_open_variance:,.2f} remaining ({result.open_exception_count} open)"
     )
     lines = [
-        f"# Month-End Order-to-Cash Reconciliation Sign-Off — {dataset.period_label}",
+        f"# Month-End Order-to-Cash Reconciliation Sign-Off - {dataset.period_label}",
         "",
         f"**Close Period:** {dataset.period_start} to {dataset.period_end}  ",
         f"**Reconciliation Status:** {status_str}  ",
@@ -44,7 +44,15 @@ def generate_close_memo(dataset: CloseDataset, result: ReconciliationResult) -> 
     else:
         for exc in result.exceptions:
             badge = exc.status.upper()
-            ai_tag = f" [AI Match {exc.ai_triage.confidence_pct}% · Verified]" if exc.ai_triage else ""
+            ai_tag = (
+                f" [AI Match {exc.ai_triage.confidence_pct}% · Verified]"
+                if (exc.ai_triage and exc.ai_triage.deterministic_sum_verified)
+                else (
+                    f" [AI Match {exc.ai_triage.confidence_pct}% · Ambiguous - Manual Review]"
+                    if exc.ai_triage
+                    else ""
+                )
+            )
             lines.append(f"- **[{badge}] {exc.title}** (${exc.variance_impact:,.2f}){ai_tag}: {exc.summary}")
             lines.append(f"  - *Chargebee:* {exc.evidence.chargebee}")
             lines.append(f"  - *Stripe:* {exc.evidence.stripe}")

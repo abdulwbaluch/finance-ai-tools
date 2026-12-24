@@ -9,7 +9,7 @@ def generate_technical_memo(contract: ContractExtraction, result: Asc606Result) 
     """Generate an audit-ready 5-Step ASC 606 Technical Accounting Memorandum in Markdown."""
     amendment_labels = {
         "separate_contract": "Separate Contract (ASC 606-10-25-12)",
-        "prospective": "Prospective — Termination of Old Contract & Creation of New Contract (ASC 606-10-25-13(a))",
+        "prospective": "Prospective - Termination of Old Contract & Creation of New Contract (ASC 606-10-25-13(a))",
         "cumulative_catch_up": "Cumulative Catch-Up Adjustment (ASC 606-10-25-13(b))",
     }
 
@@ -66,18 +66,18 @@ def generate_technical_memo(contract: ContractExtraction, result: Asc606Result) 
             else f"Point in Time (Delivery: {(alloc.delivery_date or alloc.start_date).isoformat()})"
         )
         bundled_note = (
-            f" — includes non-distinct bundled item(s): {', '.join(alloc.bundled_member_names)}"
+            f" - includes non-distinct bundled item(s): {', '.join(alloc.bundled_member_names)}"
             if alloc.bundled_member_names
             else ""
         )
         pa_note = ""
         if alloc.pob_type == "partner_hardware":
             pa_note = (
-                " — **Principal (Gross)**"
+                " - **Principal (Gross)**"
                 if alloc.is_principal
-                else f" — **Agent (Net Commission; ${alloc.partner_payable:,.2f} remitted to OEM)**"
+                else f" - **Agent (Net Commission; ${alloc.partner_payable:,.2f} remitted to OEM)**"
             )
-        lines.append(f"- **{alloc.name}** — {pattern_label}{bundled_note}{pa_note}")
+        lines.append(f"- **{alloc.name}** - {pattern_label}{bundled_note}{pa_note}")
 
     lines.extend(
         [

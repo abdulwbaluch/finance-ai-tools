@@ -112,14 +112,14 @@ def triage_unapplied_wire_with_llm(
         + (
             f" [Deterministic check PASS: sum ${verified_sum:,.2f} == ${wire_amount:,.2f}.]"
             if exact_match
-            else f" [BLOCKED: sum ${verified_sum:,.2f} != ${wire_amount:,.2f} — requires manual review.]"
+            else f" [BLOCKED: sum ${verified_sum:,.2f} != ${wire_amount:,.2f} - requires manual review.]"
         ),
     )
 
 
 def draft_exception_audit_note(exc: ReconciliationException) -> str:
     return (
-        f"[{exc.severity.upper()}] {exc.title} (${exc.variance_impact:,.2f}) — "
+        f"[{exc.severity.upper()}] {exc.title} (${exc.variance_impact:,.2f}) - "
         f"{exc.summary} Evidence: Chargebee ({exc.evidence.chargebee}) | "
         f"Stripe ({exc.evidence.stripe}) | ERP ({exc.evidence.erp_gl})."
     )

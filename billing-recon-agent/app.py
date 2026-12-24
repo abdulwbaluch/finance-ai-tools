@@ -35,7 +35,7 @@ with st.sidebar:
         chosen = st.selectbox("Close Period", list(label_map.keys()))
         dataset = SAMPLE_CLOSES[label_map[chosen]]
     else:
-        st.caption("Upload Chargebee, Stripe, and ERP GL CSV exports (processed locally — zero cloud upload).")
+        st.caption("Upload Chargebee, Stripe, and ERP GL CSV exports (processed locally - zero cloud upload).")
         p_label = st.text_input("Period Label", value="Custom Close")
         p_start = st.date_input("Period Start", value=date(2026, 1, 1))
         p_end = st.date_input("Period End", value=date(2026, 1, 31))
@@ -64,7 +64,11 @@ with st.sidebar:
 
     st.divider()
     st.header("2. Reconciliation Policy")
-    tol_label = st.radio("FX Rounding Dust Tolerance", ["$0.00 (Strict Exact)", "$5.00 (Auto-Clear FX Dust)"], index=0)
+    tol_label = st.radio(
+        "FX Rounding Dust Tolerance",
+        ["$0.00 (Strict Exact)", "$5.00/item Auto-Clear ($25.00 period cap)"],
+        index=0,
+    )
     fx_tol = Decimal("5.00") if "5.00" in tol_label else Decimal("0.00")
 
 if dataset is None:
@@ -110,12 +114,19 @@ with tab_exc:
             st.rerun()
 
     if not result.exceptions:
-        st.success("Zero exceptions detected — Chargebee, Stripe, and ERP GL tie cleanly to $0.00.")
+        st.success("Zero exceptions detected - Chargebee, Stripe, and ERP GL tie cleanly to $0.00.")
     else:
         for exc in result.exceptions:
             status_tag = exc.status.upper()
-            ai_suffix = f" · AI Match {exc.ai_triage.confidence_pct}%" if exc.ai_triage else ""
-            header = f"[{status_tag}] {exc.title} — ${exc.variance_impact:,.2f}{ai_suffix}"
+            if exc.ai_triage:
+                ai_suffix = (
+                    f" · AI Match {exc.ai_triage.confidence_pct}%"
+                    if exc.ai_triage.deterministic_sum_verified
+                    else " · Ambiguous - Manual Review"
+                )
+            else:
+                ai_suffix = ""
+            header = f"[{status_tag}] {exc.title} - ${exc.variance_impact:,.2f}{ai_suffix}"
             with st.expander(header, expanded=(exc.status == "open")):
                 st.write(exc.summary)
                 e1, e2, e3 = st.columns(3)
@@ -124,10 +135,16 @@ with tab_exc:
                 e3.markdown(f"**ERP GL**\n\n{exc.evidence.erp_gl}")
 
                 if exc.ai_triage:
-                    st.info(
-                        f"**AI Triage ({exc.ai_triage.confidence_pct}% · Deterministic Sum Verified):** "
-                        f"{exc.ai_triage.reasoning}\n\nBank memo: `\"{exc.ai_triage.bank_memo_quote}\"`"
-                    )
+                    if exc.ai_triage.deterministic_sum_verified:
+                        st.info(
+                            f"**AI Triage ({exc.ai_triage.confidence_pct}% · Deterministic Sum Verified):** "
+                            f"{exc.ai_triage.reasoning}\n\nBank memo: `\"{exc.ai_triage.bank_memo_quote}\"`"
+                        )
+                    else:
+                        st.warning(
+                            f"**AI Triage ({exc.ai_triage.confidence_pct}% · Ambiguity Guard - Manual Review Required):** "
+                            f"{exc.ai_triage.reasoning}\n\nBank memo: `\"{exc.ai_triage.bank_memo_quote}\"`"
+                        )
 
                 je_preview = pd.DataFrame(
                     [

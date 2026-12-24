@@ -365,7 +365,7 @@ def run_reconciliation_engine(
                 title=f"Chargebee ↔ Stripe Sync Gap ({inv.invoice_id})",
                 summary=(
                     f"{inv.customer_name} paid ${txn.gross_amount:,.2f} via Stripe ({txn.txn_id} in {txn.payout_id}), "
-                    f"but Chargebee webhook dropped—leaving {inv.invoice_id} Open and A/R unrelieved."
+                    f"but Chargebee webhook dropped - leaving {inv.invoice_id} Open and A/R unrelieved."
                 ),
                 variance_impact=txn.gross_amount,
                 action_note=f"Post clearing JE and mark Chargebee invoice {inv.invoice_id} paid against {txn.txn_id}.",

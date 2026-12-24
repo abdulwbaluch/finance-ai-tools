@@ -585,7 +585,7 @@ def run_asc606_engine(
                     account_name="Accounts Receivable",
                     debit=total_invoice,
                     credit=ZERO,
-                    memo=f"Customer billing — {contract.customer_name}",
+                    memo=f"Customer billing - {contract.customer_name}",
                 )
             )
             if pt_bill > ZERO:
@@ -671,7 +671,7 @@ def run_asc606_engine(
                     if amt > ZERO:
                         acct_code, acct_name = _revenue_account_for(alloc)
                         memo_text = (
-                            f"{alloc.name} — net commission recognized upon OEM shipment (ASC 606-10-55-38, {mk})"
+                            f"{alloc.name} - net commission recognized upon OEM shipment (ASC 606-10-55-38, {mk})"
                             if (alloc.pob_type == "partner_hardware" and not alloc.is_principal)
                             else f"{alloc.name} ({mk})"
                         )
@@ -698,7 +698,7 @@ def run_asc606_engine(
                                     account_name="Cost of Hardware Revenue (COGS)",
                                     debit=alloc.partner_cost,
                                     credit=ZERO,
-                                    memo=f"OEM hardware cost matching gross revenue — net gross margin ${gross_margin:,.2f} ({mk})",
+                                    memo=f"OEM hardware cost matching gross revenue - net gross margin ${gross_margin:,.2f} ({mk})",
                                 )
                             )
                             journal_entries.append(
@@ -706,7 +706,7 @@ def run_asc606_engine(
                                     period=mk,
                                     entry_type="Cost of Revenue (COGS)",
                                     account_code="2000",
-                                    account_name="Accounts Payable — OEM Vendor",
+                                    account_name="Accounts Payable - OEM Vendor",
                                     debit=ZERO,
                                     credit=alloc.partner_cost,
                                     memo=f"Amount payable to OEM vendor for fulfilled hardware ({mk})",

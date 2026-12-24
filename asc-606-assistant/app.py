@@ -30,7 +30,7 @@ st.caption(
     "deterministic Decimal math computes SSP allocation, Principal vs. Agent gross/net + COGS, Amendments, Net Contract Asset/Liability, and ERP Journal Entries."
 )
 
-# Sidebar — Mode & Input Selection
+# Sidebar - Mode & Input Selection
 with st.sidebar:
     st.header("1. Contract Source")
     mode = st.radio(
@@ -50,7 +50,7 @@ with st.sidebar:
         contract = SAMPLE_CONTRACTS[options[chosen_label]]
 
     elif mode.startswith("Templated"):
-        st.caption("Fill in the structured template below—deterministic engine recalculates live.")
+        st.caption("Fill in the structured template below - deterministic engine recalculates live.")
         cust_name = st.text_input("Customer Name", value="Vertex Cloud Corp.")
         c_start = st.date_input("Contract Start", value=date(2026, 1, 1))
         c_end = st.date_input("Contract End", value=date(2026, 12, 31))
@@ -146,7 +146,7 @@ with st.sidebar:
             contract_id="custom-template",
             scenario_label="Custom Contract Template",
             customer_name=cust_name,
-            contract_title=f"Custom Order Form — {cust_name}",
+            contract_title=f"Custom Order Form - {cust_name}",
             execution_date=c_start,
             contract_start=c_start,
             contract_end=c_end,
@@ -225,7 +225,7 @@ with st.sidebar:
 
         if pob.principal_agent.applicable:
             st.subheader(f"Principal vs. Agent Check: {pob.name}")
-            st.caption("Answer 3 operational questions (ASC 606-10-55-39) — the engine auto-concludes Gross vs. Net:")
+            st.caption("Answer 3 operational questions (ASC 606-10-55-39) - the engine auto-concludes Gross vs. Net:")
             pa = pob.principal_agent
             p1 = (
                 st.radio(
@@ -406,6 +406,22 @@ with tab_je:
 
 with tab_flags:
     st.subheader("Controller Review & GAAP Flags")
+    high_review_flags = [f for f in result.flags if f.severity == "high" and f.requires_controller_signoff]
+    ack_checked = False
+    if high_review_flags:
+        ack_checked = st.checkbox(
+            f"Controller GAAP review logged for {len(high_review_flags)} high-severity judgment(s) before audit sign-off",
+            key=f"ack_gaap_{contract.contract_id}",
+        )
+    if contract.termination_for_convenience and contract.termination_refund_pro_rata:
+        notice = contract.termination_notice_days or 30
+        st.warning(
+            f"**Enforceable Term Check (ASC 606-10-25-3 / 25-11):** Because this contract includes a "
+            f"{notice}-day termination-for-convenience clause with pro-rata refund and no substantive penalty, "
+            f"the enforceable contract term under US GAAP would truncate to {notice} days and Unbilled A/R (1250) "
+            "would not be recorded. The 24-month waterfall illustrates Contract Asset mechanics assuming a "
+            "substantive termination penalty or binding commitment."
+        )
     if not result.flags:
         st.success("No exceptions flagged.")
     for flag in result.flags:
@@ -415,7 +431,12 @@ with tab_flags:
                 st.caption(f'Source quote: "{flag.source_quote}"')
 
     st.subheader("Audit Trail & Policy Log")
-    for line in result.audit_trail:
+    trail_lines = list(result.audit_trail)
+    if ack_checked and high_review_flags:
+        trail_lines.append(
+            f"Controller acknowledged {len(high_review_flags)} high-severity GAAP judgment(s) for audit file."
+        )
+    for line in trail_lines:
         st.markdown(f"- {line}")
 
 with tab_memo:

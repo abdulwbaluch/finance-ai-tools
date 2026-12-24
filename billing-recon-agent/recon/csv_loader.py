@@ -88,7 +88,7 @@ def load_close_from_csvs(
     return CloseDataset(
         close_id="custom-csv-close",
         period_label=period_label,
-        scenario_label=f"Uploaded CSV Close — {period_label}",
+        scenario_label=f"Uploaded CSV Close - {period_label}",
         description="Custom 3-way reconciliation loaded from local Chargebee, Stripe, and ERP GL CSV exports.",
         period_start=period_start,
         period_end=period_end,
