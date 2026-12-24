@@ -135,3 +135,46 @@ def test_technical_memo_renders_all_sections():
     assert "Step 1: Identify the Contract" in memo
     assert "Principal vs. Agent Assessment" in memo
     assert "PASS" in memo
+
+
+def test_negative_cumulative_catchup_posts_balanced_reversal_je():
+    from datetime import date
+
+    base = SAMPLE_CONTRACTS["midterm-amendment"]
+    # Downward price concession (negative incremental consideration) triggering a negative cumulative catch-up month
+    downward_am = base.amendment.model_copy(
+        update={
+            "incremental_consideration": Decimal("-40000.00"),
+            "incremental_ssp": Decimal("-40000.00"),
+            "adds_distinct_goods_or_services": False,
+            "priced_at_ssp": False,
+            "new_end_date": date(2026, 12, 31),
+        }
+    )
+    downward_contract = base.model_copy(update={"amendment": downward_am})
+    res = run_asc606_engine(
+        downward_contract,
+        ControllerOverrides(proration_method="equal_monthly", amendment_treatment_override="cumulative_catch_up"),
+    )
+    jul_2026 = next(r for r in res.waterfall if r.period == "2026-07")
+    assert jul_2026.total_recognized < Decimal("0.00")
+    assert any(j.period == "2026-07" and j.account_code == "4000" and j.debit > Decimal("0.00") for j in res.journal_entries)
+    assert res.tie_out.passed is True
+    assert res.tie_out.je_variance == Decimal("0.00")
+    assert res.tie_out.revenue_variance == Decimal("0.00")
+
+
+def test_mid_month_amendment_daily_proration_ties_to_zero():
+    from datetime import date
+
+    base = SAMPLE_CONTRACTS["midterm-amendment"]
+    mid_month_am = base.amendment.model_copy(update={"effective_date": date(2026, 7, 15)})
+    mid_month_contract = base.model_copy(update={"amendment": mid_month_am})
+    for treatment in ("prospective", "cumulative_catch_up", "separate_contract"):
+        res = run_asc606_engine(
+            mid_month_contract,
+            ControllerOverrides(proration_method="exact_daily", amendment_treatment_override=treatment),
+        )
+        assert res.tie_out.passed is True
+        assert res.tie_out.revenue_variance == Decimal("0.00")
+        assert res.tie_out.je_variance == Decimal("0.00")

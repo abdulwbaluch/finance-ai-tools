@@ -22,11 +22,12 @@ from .models import (
 PENNY = Decimal("0.01")
 ZERO = Decimal("0.00")
 FX_DUST_CEILING = Decimal("5.00")
+FX_DUST_AGGREGATE_CAP = Decimal("25.00")
 
 ACCOUNT_NAMES: dict[str, str] = {
     "1000": "Operating Cash (Bank)",
     "1050": "Stripe Clearing (Undeposited Funds)",
-    "1200": "Accounts Receivable",
+    "1200": "Accounts Receivable (Cleared Billings)",
     "2200": "Unapplied Customer Cash",
     "4900": "Refunds & Chargebacks",
     "5200": "Payment Processing Fees",
@@ -47,8 +48,8 @@ def _find_exact_invoice_subset(
     target: Decimal,
     memo: str,
     open_invoices: list[ChargebeeInvoice],
-) -> tuple[list[ChargebeeInvoice], int] | None:
-    """Deterministic subset-sum verification for messy unapplied wire memos."""
+) -> tuple[list[ChargebeeInvoice], int, bool, int] | None:
+    """Deterministic subset-sum verification for messy unapplied wire memos with ambiguity guard."""
     memo_lower = memo.lower()
     memo_tokens = _norm_tokens(memo)
 
@@ -60,7 +61,7 @@ def _find_exact_invoice_subset(
         or (inv.invoice_id.split("-")[-1] in memo_lower and len(inv.invoice_id.split("-")[-1]) >= 4)
     ]
     if mentioned and q(sum((i.invoice_amount for i in mentioned), ZERO)) == q(target):
-        return mentioned, 96
+        return mentioned, 96, False, 1
 
     # Next group open invoices by customer with token overlap and verify exact penny sum
     by_customer: dict[str, list[ChargebeeInvoice]] = defaultdict(list)
@@ -72,11 +73,15 @@ def _find_exact_invoice_subset(
         overlap = len(cust_tokens & memo_tokens)
         if overlap == 0:
             continue
+        matches: list[list[ChargebeeInvoice]] = []
         for r in range(1, min(len(invs), 4) + 1):
             for combo in combinations(invs, r):
                 if q(sum((i.invoice_amount for i in combo), ZERO)) == q(target):
-                    confidence = 94 if overlap >= 1 else 86
-                    return list(combo), confidence
+                    matches.append(list(combo))
+        if len(matches) == 1:
+            return matches[0], 94, False, 1
+        if len(matches) > 1:
+            return matches[0], 55, True, len(matches)
 
     return None
 
@@ -456,7 +461,10 @@ def run_reconciliation_engine(
                 + f" in payout {txn.payout_id} ({txn.txn_id}), but no credit memo or GL entry exists in ERP."
             ),
             variance_impact=total_deducted,
-            action_note=f"Post contra-revenue & dispute fee JE and issue matching credit note in Chargebee.",
+            action_note=(
+                "Post contra-revenue & dispute fee JE and issue matching credit note in Chargebee "
+                "(assumes prior revenue earned; if unearned, reclassify debit to 2300 Deferred Revenue)."
+            ),
             evidence=ThreeWayEvidence(
                 chargebee=f"No credit note issued for {txn.customer_name} ({txn.invoice_id or 'prior period invoice'}).",
                 stripe=f"{kind_label} {txn.txn_id}: -${principal:,.2f} principal, ${fee:,.2f} fee deducted from {txn.payout_id}.",
@@ -587,7 +595,15 @@ def run_reconciliation_engine(
         )
         exceptions.append(_apply_status(exc, policy, audit_trail))
 
-    # Minor FX Rounding Dust (controlled by policy.fx_dust_tolerance)
+    # Minor FX Rounding Dust (controlled by policy.fx_dust_tolerance AND aggregate period materiality cap)
+    total_period_dust = q(sum((abs(t.fx_fee_or_spread) for t in dust_fx_txns), ZERO))
+    aggregate_cap_exceeded = total_period_dust > FX_DUST_AGGREGATE_CAP
+    if aggregate_cap_exceeded and policy.fx_dust_tolerance > ZERO:
+        audit_trail.append(
+            f"Aggregate period FX dust (${total_period_dust:,.2f}) exceeds ${FX_DUST_AGGREGATE_CAP:,.2f} "
+            f"period materiality cap - auto-clear disabled; escalated to Controller review."
+        )
+
     for txn in dust_fx_txns:
         dust_amt = q(txn.fx_fee_or_spread)
         abs_dust = abs(dust_amt)
@@ -614,22 +630,30 @@ def run_reconciliation_engine(
                 memo=f"Clear FX rounding dust on {txn.invoice_id or txn.txn_id} from 1050 Clearing",
             ),
         ]
-        should_auto_clear = policy.fx_dust_tolerance >= abs_dust and policy.fx_dust_tolerance > ZERO
+        should_auto_clear = (
+            policy.fx_dust_tolerance >= abs_dust
+            and policy.fx_dust_tolerance > ZERO
+            and not aggregate_cap_exceeded
+        )
         exc = ReconciliationException(
             id=exc_id,
             category="fx_rounding_dust",
-            severity="low",
+            severity="medium" if aggregate_cap_exceeded else "low",
             title=f"Minor {txn.currency} FX Rounding Drift (${abs_dust:,.2f})",
             summary=(
                 f"Stripe settled {txn.customer_name} ({txn.invoice_id}) with a ${abs_dust:,.2f} {txn.currency} spot-rate rounding drift."
                 + (
-                    f" Auto-cleared under ${policy.fx_dust_tolerance:,.2f} policy."
+                    f" Auto-cleared under ${policy.fx_dust_tolerance:,.2f} per-item / ${FX_DUST_AGGREGATE_CAP:,.2f} period cap."
                     if should_auto_clear
-                    else " Enable $5.00 FX dust tolerance in Options to auto-clear minor rounding."
+                    else (
+                        f" Escalated for manual approval - cumulative period FX dust (${total_period_dust:,.2f}) exceeds ${FX_DUST_AGGREGATE_CAP:,.2f} cap."
+                        if aggregate_cap_exceeded and policy.fx_dust_tolerance >= abs_dust
+                        else " Enable $5.00 FX dust tolerance in Options to auto-clear minor rounding (subject to $25.00 period cap)."
+                    )
                 )
             ),
             variance_impact=abs_dust,
-            action_note="Auto-clears to 6900 FX Gain/Loss when FX tolerance policy covers amount.",
+            action_note="Auto-clears to 6900 FX Gain/Loss when within per-item tolerance and $25.00 aggregate period cap.",
             evidence=ThreeWayEvidence(
                 chargebee=f"{txn.invoice_id} ({txn.currency}) booked at invoice-date spot rate.",
                 stripe=f"Settled in {txn.payout_id} with ${abs_dust:,.2f} FX rounding delta ({txn.txn_id}).",
@@ -653,7 +677,7 @@ def run_reconciliation_engine(
         match = _find_exact_invoice_subset(ue.credit, ue.memo, remaining_open_invoices)
         exc_id = f"unapplied-{ue.reference_id}"
         if match:
-            matched_invs, conf = match
+            matched_invs, conf, is_ambiguous, cand_count = match
             inv_ids = [i.invoice_id for i in matched_invs]
             inv_breakdown = " + ".join(f"{i.invoice_id} (${i.invoice_amount:,.2f})" for i in matched_invs)
             customer = matched_invs[0].customer_name
@@ -661,28 +685,46 @@ def run_reconciliation_engine(
                 suggested_by_ai=True,
                 confidence_pct=conf,
                 matched_invoice_ids=inv_ids,
-                deterministic_sum_verified=True,
+                deterministic_sum_verified=not is_ambiguous,
                 bank_memo_quote=ue.memo,
                 reasoning=(
-                    f"Parsed customer & invoice references from unstructured wire memo; "
-                    f"deterministic Decimal check verified {inv_breakdown} = ${ue.credit:,.2f} ($0.00 diff)."
+                    f"Ambiguity guard triggered: {cand_count} different invoice combinations for {customer} "
+                    f"sum to ${ue.credit:,.2f}. Blocked high-confidence auto-suggestion pending remittance verification."
+                    if is_ambiguous
+                    else (
+                        f"Parsed customer & invoice references from unstructured wire memo; "
+                        f"deterministic Decimal check verified {inv_breakdown} = ${ue.credit:,.2f} ($0.00 diff)."
+                    )
                 ),
             )
             exc = ReconciliationException(
                 id=exc_id,
                 category="unapplied_cash_ai_match",
-                severity="medium",
-                title=f"Unapplied Bundled Wire — AI Matched ({customer})",
+                severity="high" if is_ambiguous else "medium",
+                title=(
+                    f"Unapplied Wire - Ambiguous Multi-Subset Match ({customer})"
+                    if is_ambiguous
+                    else f"Unapplied Bundled Wire - Matched ({customer})"
+                ),
                 summary=(
                     f"Bank received ${ue.credit:,.2f} ({ue.reference_id}) parked in 2200 Unapplied Cash. "
-                    f"AI Triage matched {inv_breakdown} to the exact penny—awaiting Controller approval."
+                    f"Found {cand_count} distinct open-invoice combinations summing to ${ue.credit:,.2f} - manual customer remittance verification required before posting."
+                    if is_ambiguous
+                    else (
+                        f"Bank received ${ue.credit:,.2f} ({ue.reference_id}) parked in 2200 Unapplied Cash. "
+                        f"Memo triage matched {inv_breakdown} to the exact penny - awaiting Controller approval."
+                    )
                 ),
                 variance_impact=ue.credit,
-                action_note=f"Apply cash to {', '.join(inv_ids)} in Chargebee and post cash application JE.",
+                action_note=(
+                    f"Confirm remittance advice with {customer} before applying cash (multiple invoice subsets sum to ${ue.credit:,.2f})."
+                    if is_ambiguous
+                    else f"Apply cash to {', '.join(inv_ids)} in Chargebee and post cash application JE."
+                ),
                 evidence=ThreeWayEvidence(
                     chargebee=f"Open invoices: {inv_breakdown} for {customer}.",
                     stripe="Not applicable (settled via direct bank ACH/wire).",
-                    erp_gl=f"{ue.entry_id} parked ${ue.credit:,.2f} in 2200 Unapplied Cash — memo: \"{ue.memo}\".",
+                    erp_gl=f"{ue.entry_id} parked ${ue.credit:,.2f} in 2200 Unapplied Cash - memo: \"{ue.memo}\".",
                 ),
                 ai_triage=ai_info,
                 proposed_je=[

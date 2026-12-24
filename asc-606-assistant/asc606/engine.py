@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from calendar import monthrange
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 
 from .models import (
@@ -421,11 +421,23 @@ def run_asc606_engine(
         if contract.amendment and contract.amendment.target_pob_id == alloc.id and amendment_treatment:
             am = contract.amendment
             mod_month = month_key(am.effective_date)
+            split_mid_month = am.effective_date.day > 1 and ov.proration_method == "exact_daily"
 
             # Original schedule prior to modification
             orig_sched = prorate_amount(alloc.allocated_price, alloc.start_date, alloc.end_date, ov.proration_method)
-            pre_mod_sched = {k: v for k, v in orig_sched.items() if k < mod_month}
-            recognized_pre_mod = sum(pre_mod_sched.values(), ZERO)
+            pre_mod_sched: dict[str, Decimal] = {}
+            for k, v in orig_sched.items():
+                if k < mod_month:
+                    pre_mod_sched[k] = v
+                elif k == mod_month and split_mid_month:
+                    my, mm = int(k[:4]), int(k[5:7])
+                    day_before = am.effective_date - timedelta(days=1)
+                    pre_days = active_days_in_month(my, mm, alloc.start_date, day_before)
+                    full_days = active_days_in_month(my, mm, alloc.start_date, alloc.end_date)
+                    pre_slice = q2(v * Decimal(pre_days) / Decimal(full_days)) if full_days > 0 else ZERO
+                    if pre_slice != ZERO:
+                        pre_mod_sched[k] = pre_slice
+            recognized_pre_mod = q2(sum(pre_mod_sched.values(), ZERO))
 
             if amendment_treatment == "separate_contract":
                 # Keep original schedule intact; layer incremental consideration as separate POB over new window
@@ -445,7 +457,8 @@ def run_asc606_engine(
                 blended_pool = q2(unrecognized_remaining + am.incremental_consideration)
                 post_mod_sched = prorate_amount(blended_pool, am.effective_date, am.new_end_date, ov.proration_method)
                 combined = dict(pre_mod_sched)
-                combined.update(post_mod_sched)
+                for k, v in post_mod_sched.items():
+                    combined[k] = q2(combined.get(k, ZERO) + v)
                 pob_schedules[alloc.id] = combined
                 alloc.allocated_price = q2(alloc.allocated_price + am.incremental_consideration)
                 alloc.end_date = am.new_end_date
@@ -454,14 +467,28 @@ def run_asc606_engine(
                 # ASC 606-10-25-13(b): Cumulative catch-up based on updated total contract price over full term
                 updated_total = q2(alloc.allocated_price + am.incremental_consideration)
                 full_updated = prorate_amount(updated_total, alloc.start_date, am.new_end_date, ov.proration_method)
-                should_have_recognized_pre = sum((v for k, v in full_updated.items() if k < mod_month), ZERO)
+                should_have_recognized_pre = ZERO
+                mod_month_pre_updated = ZERO
+                for k, v in full_updated.items():
+                    if k < mod_month:
+                        should_have_recognized_pre = q2(should_have_recognized_pre + v)
+                    elif k == mod_month and split_mid_month:
+                        my, mm = int(k[:4]), int(k[5:7])
+                        day_before = am.effective_date - timedelta(days=1)
+                        pre_days = active_days_in_month(my, mm, alloc.start_date, day_before)
+                        full_days = active_days_in_month(my, mm, alloc.start_date, am.new_end_date)
+                        mod_month_pre_updated = q2(v * Decimal(pre_days) / Decimal(full_days)) if full_days > 0 else ZERO
+                        should_have_recognized_pre = q2(should_have_recognized_pre + mod_month_pre_updated)
                 catch_up = q2(should_have_recognized_pre - recognized_pre_mod)
                 catch_up_by_month[mod_month] = q2(catch_up_by_month.get(mod_month, ZERO) + catch_up)
 
                 combined = dict(pre_mod_sched)
                 for k, v in full_updated.items():
-                    if k >= mod_month:
-                        combined[k] = q2(v + catch_up) if k == mod_month else v
+                    if k == mod_month:
+                        post_part = q2(v - mod_month_pre_updated) if split_mid_month else v
+                        combined[k] = q2(combined.get(k, ZERO) + post_part + catch_up)
+                    elif k > mod_month:
+                        combined[k] = v
                 pob_schedules[alloc.id] = combined
                 alloc.allocated_price = updated_total
                 alloc.end_date = am.new_end_date
@@ -686,7 +713,7 @@ def run_asc606_engine(
                                 )
                             )
             else:
-                # Rare negative cumulative catch-up adjustment (ASC 606-10-25-13(b))
+                # Negative cumulative catch-up adjustment (ASC 606-10-25-13(b) downward modification)
                 abs_rev = q2(-total_rec)
                 for alloc in allocated:
                     amt = rec_by_pob.get(alloc.id, ZERO)
@@ -700,20 +727,49 @@ def run_asc606_engine(
                                 account_name=acct_name,
                                 debit=q2(-amt),
                                 credit=ZERO,
-                                memo=f"Cumulative catch-up adjustment — {alloc.name} ({mk})",
+                                memo=f"Cumulative catch-up reversal - {alloc.name} ({mk})",
                             )
                         )
-                journal_entries.append(
-                    JournalEntryLine(
-                        period=mk,
-                        entry_type=entry_label,
-                        account_code="2300",
-                        account_name="Deferred Revenue (Contract Liability)",
-                        debit=ZERO,
-                        credit=abs_rev,
-                        memo=f"Deferred revenue adjustment for negative cumulative catch-up ({mk})",
+                    elif amt > ZERO:
+                        acct_code, acct_name = _revenue_account_for(alloc)
+                        journal_entries.append(
+                            JournalEntryLine(
+                                period=mk,
+                                entry_type=entry_label,
+                                account_code=acct_code,
+                                account_name=acct_name,
+                                debit=ZERO,
+                                credit=amt,
+                                memo=f"{alloc.name} ({mk})",
+                            )
+                        )
+                open_unbilled = q2(-post_bill_balance) if post_bill_balance < ZERO else ZERO
+                clear_unbilled = min(abs_rev, open_unbilled)
+                to_deferred = q2(abs_rev - clear_unbilled)
+                if clear_unbilled > ZERO:
+                    journal_entries.append(
+                        JournalEntryLine(
+                            period=mk,
+                            entry_type=entry_label,
+                            account_code="1250",
+                            account_name="Unbilled A/R (Contract Asset)",
+                            debit=ZERO,
+                            credit=clear_unbilled,
+                            memo=f"Reverse Contract Asset for negative cumulative catch-up ({mk})",
+                        )
                     )
-                )
+                if to_deferred > ZERO:
+                    journal_entries.append(
+                        JournalEntryLine(
+                            period=mk,
+                            entry_type=entry_label,
+                            account_code="2300",
+                            account_name="Deferred Revenue (Contract Liability)",
+                            debit=ZERO,
+                            credit=to_deferred,
+                            memo=f"Increase Deferred Revenue for negative cumulative catch-up ({mk})",
+                        )
+                    )
 
         net_balance = ending
 

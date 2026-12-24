@@ -149,3 +149,69 @@ def test_unposted_settled_payout_is_detected_and_reconciled():
     assert resolved.fully_reconciled is True
     assert resolved.je_variance == ZERO
     assert all(g.remaining_variance == ZERO for g in resolved.gl_tie_outs)
+
+
+def test_fx_dust_aggregate_cap_blocks_auto_clear():
+    from datetime import date
+    from recon.models import StripeTransaction
+
+    base = SAMPLE_CLOSES["feb-2026-routine"]
+    # Add 6 small $4.50 FX dust items ($27.00 + existing $2.15 = $29.15 > $25.00 period cap)
+    extra_dust = [
+        StripeTransaction(
+            txn_id=f"ch_dust_cap_{i}",
+            txn_type="charge",
+            invoice_id=f"CB-DUST-{i}",
+            customer_name=f"EU Dust Co {i}",
+            created_date=date(2026, 2, 10),
+            payout_id="po_202602_01",
+            payout_date=date(2026, 2, 12),
+            currency="EUR",
+            gross_amount=Decimal("100.00"),
+            processing_fee=Decimal("0.00"),
+            fx_fee_or_spread=Decimal("4.50"),
+            net_amount=Decimal("95.50"),
+        )
+        for i in range(6)
+    ]
+    ds = base.model_copy(update={"stripe_transactions": [*base.stripe_transactions, *extra_dust]})
+    res = run_reconciliation_engine(ds, ReconciliationPolicy(fx_dust_tolerance=Decimal("5.00")))
+    dust_excs = [e for e in res.exceptions if e.category == "fx_rounding_dust"]
+    assert len(dust_excs) >= 7
+    assert res.auto_cleared_count == 0
+    assert all(e.status == "open" for e in dust_excs)
+    assert any("period materiality cap" in line.lower() for line in res.audit_trail)
+
+
+def test_ambiguous_duplicate_amount_wire_flags_manual_review():
+    from datetime import date
+    from recon.models import ChargebeeInvoice
+
+    base = SAMPLE_CLOSES["jan-2026-messy"]
+    # Add an extra open invoice for Northridge Holdings LLC with identical $8,000 amount as CB-2026-1012 so two distinct subsets sum to $14,500
+    dup_inv = ChargebeeInvoice(
+        invoice_id="CB-2026-1099",
+        customer_name="Northridge Holdings LLC",
+        invoice_date=date(2026, 1, 18),
+        currency="USD",
+        invoice_amount=Decimal("8000.00"),
+        status="open",
+        payment_channel="wire",
+    )
+    # Remove explicit invoice numbers from wire memo so customer subset-sum is exercised
+    cleaned_erp = [
+        e.model_copy(update={"memo": "WIRE NORTHRIDGE HOLDINGS Q1 PAYMENT"})
+        if e.account_code == "2200" and e.credit > ZERO
+        else e
+        for e in base.erp_entries
+    ]
+    ds = base.model_copy(
+        update={"invoices": [*base.invoices, dup_inv], "erp_entries": cleaned_erp}
+    )
+    res = run_reconciliation_engine(ds)
+    ai_excs = [e for e in res.exceptions if e.category == "unapplied_cash_ai_match"]
+    assert len(ai_excs) == 1
+    assert ai_excs[0].severity == "high"
+    assert ai_excs[0].ai_triage is not None
+    assert ai_excs[0].ai_triage.deterministic_sum_verified is False
+    assert ai_excs[0].ai_triage.confidence_pct <= 60
