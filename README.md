@@ -8,8 +8,8 @@ Every tool in this repository follows the same architecture: **LLMs handle unstr
 
 | Tool | What It Solves | Stack | Live Interactive Sandbox |
 | --- | --- | --- | --- |
-| [**ASC 606 Contract-to-Revenue Assistant**](./asc-606-assistant/) | Extracts commercial terms & verbatim quotes from contracts; computes Relative SSP allocation, Principal vs. Agent (Gross + COGS vs. Net), contract amendments (`25-12` / `25-13`), Net Contract Asset/Liability waterfall, ERP JEs, and a 5-Step Audit Memo to `$0.00` variance. | Python, Pydantic v2, Pandas, Streamlit, `pytest`, Docker | [baluch.me/projects/asc-606-assistant](https://baluch.me/projects/asc-606-assistant) |
-| [**Billing-to-Ledger Reconciliation Agent**](./billing-recon-agent/) | Reconciles 3-way Order-to-Cash data (`Chargebee Invoices ↔ Stripe Payouts/Fees/Disputes ↔ ERP GL`); detects duplicates, period-end payouts in transit, sync gaps, unrecorded disputes, fee/FX drift, and AI-triaged bundled wires; ties all 8 O2C accounts to `$0.00`. | Python, Pydantic v2, Pandas, Streamlit, `pytest`, Docker | [baluch.me/projects/billing-recon-agent](https://baluch.me/projects/billing-recon-agent) |
+| [**ASC 606 Contract-to-Revenue Assistant**](./asc-606-assistant/) | Extracts commercial terms & verbatim quotes from contracts; computes Relative SSP allocation, Principal vs. Agent (Gross + COGS vs. Net), contract amendments (`25-12` / `25-13`), Net Contract Asset/Liability waterfall, ERP JEs, and a 5-Step Audit Memo to `$0.00` variance. | Python, Pydantic v2, Pandas, Streamlit, `pytest`, Docker | [baluch.me/work/asc-606-assistant](https://baluch.me/work/asc-606-assistant) |
+| [**Billing-to-Ledger Reconciliation Agent**](./billing-recon-agent/) | Reconciles 3-way Order-to-Cash data (`Chargebee Invoices ↔ Stripe Payouts/Fees/Disputes ↔ ERP GL`); detects duplicates, period-end payouts in transit, sync gaps, unrecorded disputes, fee/FX drift, and AI-triaged bundled wires; ties all 8 O2C accounts to `$0.00`. | Python, Pydantic v2, Pandas, Streamlit, `pytest`, Docker | [baluch.me/work/billing-recon-agent](https://baluch.me/work/billing-recon-agent) |
 
 ## Quickstart
 
