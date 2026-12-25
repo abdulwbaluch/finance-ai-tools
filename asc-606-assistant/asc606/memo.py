@@ -44,7 +44,7 @@ def generate_technical_memo(contract: ContractExtraction, result: Asc606Result) 
 
     if contract.termination_for_convenience:
         lines.append(
-            f"- **Enforceable Term Caution (ASC 606-10-25-11):** Termination-for-convenience clause detected "
+            f"- **Enforceable Term Caution (ASC 606-10-25-3 / 25-4):** Termination-for-convenience clause detected "
             f"({contract.termination_notice_days or 'notice'} days"
             + (", pro-rata refund" if contract.termination_refund_pro_rata else "")
             + "). Controller sign-off required to confirm enforceable duration."

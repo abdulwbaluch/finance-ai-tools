@@ -157,7 +157,7 @@ def _collect_flags(
 ) -> list[GaapFlag]:
     flags: list[GaapFlag] = []
 
-    # 1. Termination for convenience (ASC 606-10-25-11)
+    # 1. Termination for convenience (ASC 606-10-25-3 / 25-4)
     if contract.termination_for_convenience:
         severity = "high" if contract.termination_refund_pro_rata else "medium"
         notice = f"{contract.termination_notice_days}-day notice" if contract.termination_notice_days else "convenience"
@@ -165,7 +165,7 @@ def _collect_flags(
             GaapFlag(
                 code="TERM_FOR_CONVENIENCE",
                 severity=severity,
-                asc_reference="ASC 606-10-25-11",
+                asc_reference="ASC 606-10-25-3 / 25-4",
                 title="Termination for Convenience Detected",
                 detail=(
                     f"Contract permits {notice} termination"
