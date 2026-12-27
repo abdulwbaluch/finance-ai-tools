@@ -205,9 +205,17 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
         covenant_min_cash=_d(1500000),
         revolver_capacity=_d(1000000),
         revolver_annual_rate_bps=900,
-        covenant_note="$1.50M venture-debt minimum liquidity covenant tested monthly on ending bank cash.",
+        covenant_note=(
+            "$1.50M continuous minimum liquidity covenant on unrestricted DACA cash "
+            "(monitored weekly, certified monthly at W4 / W8 / W12; excludes $250K restricted lease LOC)."
+        ),
+        restricted_cash_note=(
+            "$250K office-lease Letter of Credit (included in ASC 230-10-45-4 reconciliation, "
+            "excluded from lender covenant cash)."
+        ),
         opening_bs=OpeningBalanceSheet(
             cash=_d(4850000),
+            restricted_cash=_d(250000),
             gross_ar=_d(1680000),
             allowance=_d(65000),
             unbilled_ar=_d(195000),
@@ -218,7 +226,7 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
             accrued_payroll=_d(145000),
             deferred_rev=_d(3420000),
             debt=_d(1500000),
-            apic=_d(6200000),
+            apic=_d(6450000),
             retained_earnings=_d(-4055000),
         ),
         weeks=_build_series_b_weeks(),
@@ -226,7 +234,8 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
             VarianceLineItem(
                 week=1,
                 category="Receipts",
-                line_item="Enterprise Renewal Wire (Kestrel Health)",
+                direct_key="enterprise_receipts",
+                line_item="Enterprise A/R Collections (Kestrel $185K Wire Slipped to W2)",
                 forecast=_d(330000),
                 actual=_d(145000),
                 variance_type="timing",
@@ -236,29 +245,42 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
             VarianceLineItem(
                 week=2,
                 category="Receipts",
-                line_item="Enterprise Collections (Incl. W1 Rollover + Upsell)",
+                direct_key="enterprise_receipts",
+                line_item="Enterprise A/R Collections (W1 Kestrel Rollover Cleared)",
                 forecast=_d(172000),
-                actual=_d(395000),
+                actual=_d(357000),
                 variance_type="timing",
-                controller_note="Includes +$185K W1 rollover (reversing W1 timing variance) plus +$38K early enterprise expansion receipt.",
+                controller_note="+$185K Week 1 rollover cleared Monday morning, netting cumulative W1-W2 timing variance to $0.",
+            ),
+            VarianceLineItem(
+                week=2,
+                category="Receipts",
+                direct_key="enterprise_receipts",
+                line_item="Enterprise A/R Collections (Unforecasted Mid-Term Expansion)",
+                forecast=_d(0),
+                actual=_d(38000),
+                variance_type="permanent",
+                controller_note="+$38K early enterprise seat expansion closed and wired in Week 2 (permanent upside; W2 total Enterprise A/R = $395K).",
             ),
             VarianceLineItem(
                 week=2,
                 category="Disbursements",
-                line_item="AWS & LLM Inference Compute Settlement",
+                direct_key="critical_vendor_disb",
+                line_item="Cloud & Critical Vendors AP (+$24K Inference Compute Surge)",
                 forecast=_d(50000),
                 actual=_d(74000),
                 variance_type="permanent",
-                controller_note="+$24K unbudgeted inference token spike from enterprise pilot launch - permanent runway burn; flagged for Engineering.",
+                controller_note="+$24K unbudgeted LLM inference token spike from enterprise pilot launch - permanent runway burn; flagged for Engineering.",
             ),
             VarianceLineItem(
                 week=2,
                 category="Disbursements",
+                direct_key="payroll_disb",
                 line_item="Bi-Weekly Payroll, Employer Taxes & 401(k)",
                 forecast=_d(282000),
                 actual=_d(285000),
                 variance_type="permanent",
-                controller_note="+$3K payroll tax reset variance in first January payroll run (FICA/FUTA wage-base restart).",
+                controller_note="+$3K employer payroll tax reset variance in first January payroll run (FICA/FUTA wage-base restart).",
             ),
         ],
     ),
@@ -270,9 +292,17 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
         covenant_min_cash=_d(1500000),
         revolver_capacity=_d(1000000),
         revolver_annual_rate_bps=900,
-        covenant_note="$1.50M minimum cash covenant on $2.50M venture facility - test AP hold, hiring/cloud cuts, or revolver draw to cure breach.",
+        covenant_note=(
+            "$1.50M continuous minimum liquidity covenant on $2.50M venture facility "
+            "(monitored weekly, certified monthly at W4 / W8 / W12; excludes $250K restricted lease LOC)."
+        ),
+        restricted_cash_note=(
+            "$250K office-lease Letter of Credit (included in ASC 230-10-45-4 reconciliation, "
+            "excluded from lender covenant cash)."
+        ),
         opening_bs=OpeningBalanceSheet(
             cash=_d(2350000),
+            restricted_cash=_d(250000),
             gross_ar=_d(1450000),
             allowance=_d(80000),
             unbilled_ar=_d(160000),
@@ -283,7 +313,7 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
             accrued_payroll=_d(160000),
             deferred_rev=_d(2650000),
             debt=_d(2500000),
-            apic=_d(5100000),
+            apic=_d(5350000),
             retained_earnings=_d(-6200000),
         ),
         weeks=_build_covenant_stress_weeks(),
@@ -291,17 +321,19 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
             VarianceLineItem(
                 week=1,
                 category="Receipts",
-                line_item="Enterprise Q1 Renewal Slippage (2 Accounts)",
+                direct_key="enterprise_receipts",
+                line_item="Enterprise A/R Collections ($90K Renewal Slipped to W9)",
                 forecast=_d(215000),
                 actual=_d(125000),
                 variance_type="timing",
                 reverses_in_week=9,
-                controller_note="$90K across two accounts delayed in customer procurement queues - re-forecast into Week 9 collections.",
+                controller_note="$90K across two enterprise accounts delayed in customer procurement queues - re-forecast into Week 9 collections.",
             ),
             VarianceLineItem(
                 week=2,
                 category="Receipts",
-                line_item="Monthly Stripe SMB Churn Drift",
+                direct_key="smb_stripe_receipts",
+                line_item="SMB Monthly Stripe Receipts (Net Churn Drift)",
                 forecast=_d(43000),
                 actual=_d(35000),
                 variance_type="permanent",
@@ -310,7 +342,8 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
             VarianceLineItem(
                 week=2,
                 category="Disbursements",
-                line_item="Demand-Gen & Contractor AP Run",
+                direct_key="discretionary_ap_disb",
+                line_item="Discretionary Marketing & Contractor AP Run",
                 forecast=_d(34000),
                 actual=_d(42000),
                 variance_type="permanent",
@@ -321,14 +354,22 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
     CashFlowScenario(
         id="hybrid-hardware",
         name="Meridian Diagnostics · Hardware + SaaS",
-        short_label="Hardware + SaaS WC Drag",
-        company_profile="Profitable GAAP P&L · Heavy OEM inventory build & Net-60 A/R drain cash",
+        short_label="Hardware + SaaS Cash Drag",
+        company_profile="$17M Run-Rate · Profitable GAAP P&L · OEM inventory build & Net-60 A/R drain cash",
         covenant_min_cash=_d(1250000),
         revolver_capacity=_d(1000000),
         revolver_annual_rate_bps=900,
-        covenant_note="$1.25M minimum cash covenant - illustrates why profitable GAAP Net Income still bleeds cash during hardware inventory expansion.",
+        covenant_note=(
+            "$1.25M continuous minimum liquidity covenant "
+            "(monitored weekly, certified monthly at W4 / W8 / W12; excludes $150K restricted card/customs collateral)."
+        ),
+        restricted_cash_note=(
+            "$150K customs & corporate card collateral (included in ASC 230-10-45-4 reconciliation, "
+            "excluded from lender covenant cash)."
+        ),
         opening_bs=OpeningBalanceSheet(
             cash=_d(3600000),
+            restricted_cash=_d(150000),
             gross_ar=_d(1820000),
             allowance=_d(50000),
             unbilled_ar=_d(140000),
@@ -339,7 +380,7 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
             accrued_payroll=_d(130000),
             deferred_rev=_d(2410000),
             debt=_d(1200000),
-            apic=_d(4800000),
+            apic=_d(4950000),
             retained_earnings=_d(-1760000),
         ),
         weeks=_build_hybrid_hardware_weeks(),
@@ -347,17 +388,19 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
             VarianceLineItem(
                 week=1,
                 category="Disbursements",
-                line_item="OEM Device Batch Deposit (Pre-Shipment)",
+                direct_key="oem_inventory_disb",
+                line_item="OEM Hardware AP (Accelerated Manufacturing Batch Settlement)",
                 forecast=_d(40000),
                 actual=_d(55000),
                 variance_type="timing",
                 reverses_in_week=4,
-                controller_note="OEM required +$15K earlier deposit to lock Q1 manufacturing slot - reduces Week 4 balance wire dollar-for-dollar.",
+                controller_note="OEM pulled +$15K of invoice settlement forward to lock Q1 manufacturing slot - reduces Week 4 payable wire dollar-for-dollar.",
             ),
             VarianceLineItem(
                 week=2,
                 category="Receipts",
-                line_item="Enterprise Hardware + SaaS Bundle Collections",
+                direct_key="enterprise_receipts",
+                line_item="Enterprise Hardware + SaaS Collections (POD Hold)",
                 forecast=_d(225000),
                 actual=_d(210000),
                 variance_type="timing",
@@ -367,7 +410,8 @@ CURATED_SCENARIOS: list[CashFlowScenario] = [
             VarianceLineItem(
                 week=2,
                 category="Disbursements",
-                line_item="Expedited Air Freight & Customs Duties",
+                direct_key="critical_vendor_disb",
+                line_item="Critical Ops & Freight AP (+$8K Expedited Air Freight)",
                 forecast=_d(48000),
                 actual=_d(56000),
                 variance_type="permanent",

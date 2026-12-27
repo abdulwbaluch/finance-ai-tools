@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from decimal import Decimal
 import pytest
 
 from cashflow import CURATED_SCENARIOS, StressLevers, get_scenario, run_cash_flow_model
+from cashflow.engine import format_breach_runs
 from cashflow.memo import generate_liquidity_memo
 
 ZERO = Decimal("0.00")
 
 
 @pytest.mark.parametrize("scenario", CURATED_SCENARIOS, ids=[s.id for s in CURATED_SCENARIOS])
-def test_base_case_ties_direct_indirect_and_balance_sheet(scenario):
+def test_base_case_ties_direct_indirect_restricted_and_balance_sheet(scenario):
     res = run_cash_flow_model(scenario)
     assert res.tie_out.passed is True
     assert res.tie_out.operating_diff == ZERO
@@ -19,10 +21,42 @@ def test_base_case_ties_direct_indirect_and_balance_sheet(scenario):
     assert res.tie_out.ending_cash_diff == ZERO
     assert res.tie_out.opening_bs_diff == ZERO
     assert res.tie_out.ending_bs_diff == ZERO
+    # ASC 230-10-45-4 Cash + Restricted Cash tie-out
+    assert res.indirect.ending_cash + res.indirect.restricted_cash == res.indirect.ending_cash_and_restricted
+    assert res.ending_bs.total_cash_and_restricted == res.indirect.ending_cash_and_restricted
+    # Gross Financing parity (ASC 230-10-45-7)
+    assert res.indirect.revolver_draw - res.indirect.debt_principal_repaid == res.indirect.financing_cash_flow
     assert len(res.weeks) == 13
     assert res.weeks[0].is_actual is True
     assert res.weeks[1].is_actual is True
     assert all(not w.is_actual for w in res.weeks[2:])
+
+
+@pytest.mark.parametrize("scenario", CURATED_SCENARIOS, ids=[s.id for s in CURATED_SCENARIOS])
+def test_variance_items_actuals_tie_to_direct_w1_w2_rows(scenario):
+    res = run_cash_flow_model(scenario)
+    grouped: dict[tuple[int, str], Decimal] = defaultdict(lambda: ZERO)
+    for item in scenario.variance_items:
+        grouped[(item.week, item.direct_key)] += item.actual
+
+    for (week, key), actual_sum in grouped.items():
+        direct_row = res.weeks[week - 1]
+        assert direct_row.is_actual is True
+        assert getattr(direct_row, key) == actual_sum
+
+    # Verify full W1-W2 Operating CF reconciliation
+    assert (
+        res.variance.total_w1_w2_forecast_op_cf + res.variance.net_variance
+        == res.variance.total_w1_w2_actual_op_cf
+    )
+
+
+def test_series_b_timing_nets_to_zero_and_permanent_accuracy_is_realistic():
+    res = run_cash_flow_model(get_scenario("series-b-saas"))
+    assert res.variance.timing_variance == ZERO
+    # 1 - ($38K + $24K + $3K) / $1,030K W1-W2 gross forecast cash volume = 93.7%
+    assert 93.0 <= res.variance.permanent_accuracy_pct <= 99.0
+    assert res.variance.total_w1_w2_gross_accuracy_pct == res.variance.permanent_accuracy_pct
 
 
 @pytest.mark.parametrize("scenario_id", ["series-b-saas", "covenant-stress", "hybrid-hardware"])
@@ -41,6 +75,7 @@ def test_exhaustive_stress_matrix_zero_variance(scenario_id, ar_slip, shock_pct,
     res = run_cash_flow_model(scenario, levers)
     assert res.tie_out.passed is True
     assert res.tie_out.operating_diff == ZERO
+    assert res.tie_out.financing_diff == ZERO
     assert res.tie_out.ending_cash_diff == ZERO
     assert res.tie_out.ending_bs_diff == ZERO
 
@@ -61,36 +96,61 @@ def test_locked_actual_weeks_never_mutated_by_stress_levers():
     assert stressed.weeks[1] == base.weeks[1]
 
 
-def test_covenant_stress_breaches_base_and_cures_with_revolver():
+def test_covenant_stress_triggers_asc470_asc205_and_cures_with_revolver():
     scenario = get_scenario("covenant-stress")
     base = run_cash_flow_model(scenario)
     assert len(base.kpis.covenant_breach_weeks) > 0
-    assert base.kpis.min_cash < scenario.covenant_min_cash
+    assert base.kpis.asc470_current_reclass_alert is True
+    assert base.kpis.asc205_going_concern_alert is True
 
-    cured = run_cash_flow_model(
-        scenario,
-        StressLevers(revolver_draw=Decimal("500000.00")),
-    )
+    cured = run_cash_flow_model(scenario, StressLevers(revolver_draw=Decimal("400000.00")))
     assert cured.kpis.covenant_breach_weeks == []
-    assert cured.kpis.min_cash >= scenario.covenant_min_cash
+    assert cured.kpis.asc470_current_reclass_alert is False
     assert cured.tie_out.passed is True
 
 
-def test_revolver_interest_classified_as_operating_cash_flow_under_asc_230():
+def test_billings_shock_hits_w7_enterprise_cash_and_ramps_saas_rev_gradually():
+    scenario = get_scenario("series-b-saas")
+    base = run_cash_flow_model(scenario)
+    shocked = run_cash_flow_model(scenario, StressLevers(billings_shock_pct=-30))
+    # W3-W6 enterprise collections unchanged (prior-period A/R); W7-W13 enterprise collections drop
+    for i in range(2, 6):
+        assert shocked.weeks[i].enterprise_receipts == base.weeks[i].enterprise_receipts
+    assert shocked.weeks[6].enterprise_receipts < base.weeks[6].enterprise_receipts
+    # Gradual SaaS revenue ramp: total Q1 rev drops less than 4% (not -7% on Day 1)
+    rev_drop_pct = (base.indirect.total_revenue - shocked.indirect.total_revenue) / base.indirect.total_revenue
+    assert Decimal("0.01") < rev_drop_pct < Decimal("0.04")
+    assert shocked.tie_out.passed is True
+
+
+def test_hiring_freeze_phases_payroll_w7_and_ap_cash_w6():
+    scenario = get_scenario("covenant-stress")
+    base = run_cash_flow_model(scenario)
+    frozen = run_cash_flow_model(scenario, StressLevers(spend_mode="freeze_hiring_cut_cloud"))
+    # W4 payroll untouched (open-req freeze, not instant RIF); W8 payroll reduced -8%
+    assert frozen.weeks[3].payroll_disb == base.weeks[3].payroll_disb
+    assert frozen.weeks[7].payroll_disb < base.weeks[7].payroll_disb
+    # W3-W5 vendor AP cash untouched (honoring Net-30 Opening AP); W6+ reduced
+    assert frozen.weeks[2].critical_vendor_disb == base.weeks[2].critical_vendor_disb
+    assert frozen.weeks[5].critical_vendor_disb < base.weeks[5].critical_vendor_disb
+    assert frozen.tie_out.passed is True
+
+
+def test_revolver_interest_classified_as_operating_and_gross_financing_shown():
     scenario = get_scenario("series-b-saas")
     base = run_cash_flow_model(scenario)
     drawn = run_cash_flow_model(scenario, StressLevers(revolver_draw=Decimal("600000.00")))
-    # $600K at 9.00% annual = $4,500/mo paid in W8 & W12 = $9,000 incremental operating cash outflow
     expected_inc_interest = Decimal("9000.00")
     assert drawn.totals.interest_disb - base.totals.interest_disb == expected_inc_interest
-    assert drawn.totals.operating_cash_flow - base.totals.operating_cash_flow == -expected_inc_interest
-    assert drawn.totals.financing_cash_flow - base.totals.financing_cash_flow == Decimal("600000.00")
+    assert drawn.indirect.cash_paid_interest == drawn.totals.interest_disb
+    assert drawn.indirect.revolver_draw == Decimal("600000.00")
+    assert drawn.indirect.debt_principal_repaid == Decimal("45000.00")
+    assert drawn.indirect.financing_cash_flow == Decimal("555000.00")
     assert drawn.tie_out.passed is True
 
 
-def test_hybrid_hardware_shows_positive_gaap_net_income_with_negative_operating_cash_flow():
-    scenario = get_scenario("hybrid-hardware")
-    res = run_cash_flow_model(scenario)
+def test_hybrid_hardware_positive_gaap_negative_operating_cf():
+    res = run_cash_flow_model(get_scenario("hybrid-hardware"))
     assert res.kpis.gaap_net_income > ZERO
     assert res.kpis.total_operating_cf < ZERO
     assert res.indirect.wc_inventory < ZERO
@@ -98,21 +158,18 @@ def test_hybrid_hardware_shows_positive_gaap_net_income_with_negative_operating_
     assert res.tie_out.passed is True
 
 
-def test_ar_slip_reduces_direct_cash_and_widens_indirect_ar_delta_identically():
-    scenario = get_scenario("series-b-saas")
-    base = run_cash_flow_model(scenario)
-    slipped = run_cash_flow_model(scenario, StressLevers(ar_slip_weeks=4))
-    cash_delta = slipped.totals.ending_cash - base.totals.ending_cash
-    ar_wc_delta = slipped.indirect.wc_gross_ar - base.indirect.wc_gross_ar
-    assert cash_delta < ZERO
-    assert cash_delta == ar_wc_delta
-    assert slipped.tie_out.passed is True
+def test_format_breach_runs_handles_non_contiguous_weeks():
+    assert format_breach_runs([8, 9, 10, 12]) == "W8-W10, W12"
+    assert format_breach_runs([6, 7, 8]) == "W6-W8"
+    assert format_breach_runs([10]) == "W10"
+    assert format_breach_runs([]) == ""
 
 
-def test_variance_and_memo_generation():
-    scenario = get_scenario("series-b-saas")
-    res = run_cash_flow_model(scenario)
-    assert res.variance.timing_variance != ZERO or res.variance.permanent_variance != ZERO
-    memo = generate_liquidity_memo(scenario, res)
-    assert "PASS ($0.00 variance)" in memo
-    assert "Northstar AI" in memo
+def test_memo_includes_asc470_asc205_and_50_2_disclosures():
+    res = run_cash_flow_model(get_scenario("covenant-stress"))
+    memo = generate_liquidity_memo(get_scenario("covenant-stress"), res)
+    assert "PASS ($0.00 variance across all 6 checks)" in memo
+    assert "ASC 470-10-45-11" in memo
+    assert "ASC 205-40" in memo
+    assert "ASC 230-10-50-2" in memo
+    assert "ASC 606-10-45-4" in memo

@@ -31,10 +31,31 @@ def scale_half_up(amount: Decimal, numerator: int, denominator: int) -> Decimal:
     return _q((amount * Decimal(numerator)) / Decimal(denominator))
 
 
+def format_breach_runs(weeks: list[int]) -> str:
+    if not weeks:
+        return ""
+    runs: list[str] = []
+    start = prev = weeks[0]
+    for w in weeks[1:]:
+        if w == prev + 1:
+            prev = w
+        else:
+            runs.append(f"W{start}" if start == prev else f"W{start}-W{prev}")
+            start = prev = w
+    runs.append(f"W{start}" if start == prev else f"W{start}-W{prev}")
+    return ", ".join(runs)
+
+
 def _build_bs_snapshot(bs: OpeningBalanceSheet) -> BalanceSheetSnapshot:
     net_ar = bs.gross_ar - bs.allowance
+    total_cash_and_restricted = bs.cash + bs.restricted_cash
     total_assets = (
-        bs.cash + net_ar + bs.unbilled_ar + bs.inventory + bs.prepaid + bs.fixed_assets_net
+        total_cash_and_restricted
+        + net_ar
+        + bs.unbilled_ar
+        + bs.inventory
+        + bs.prepaid
+        + bs.fixed_assets_net
     )
     total_liabilities = bs.ap + bs.accrued_payroll + bs.deferred_rev + bs.debt
     total_equity = bs.apic + bs.retained_earnings
@@ -42,6 +63,7 @@ def _build_bs_snapshot(bs: OpeningBalanceSheet) -> BalanceSheetSnapshot:
     return BalanceSheetSnapshot(
         **bs.model_dump(),
         net_ar=net_ar,
+        total_cash_and_restricted=total_cash_and_restricted,
         total_assets=total_assets,
         total_liabilities=total_liabilities,
         total_equity=total_equity,
@@ -49,43 +71,64 @@ def _build_bs_snapshot(bs: OpeningBalanceSheet) -> BalanceSheetSnapshot:
     )
 
 
-def _compute_variance(scenario: CashFlowScenario) -> VarianceSummary:
+def _compute_variance(
+    scenario: CashFlowScenario,
+    direct_weeks: list[DirectWeekRow],
+) -> VarianceSummary:
+    actual_weeks = [w for w in direct_weeks if w.is_actual]
+    w1_w2_actual_receipts = sum((w.total_receipts for w in actual_weeks), ZERO)
+    w1_w2_actual_disb = sum((w.total_operating_disb for w in actual_weeks), ZERO)
+    w1_w2_actual_op_cf = w1_w2_actual_receipts - w1_w2_actual_disb
+
     items: list[VarianceSummaryItem] = []
-    total_forecast_net = ZERO
-    total_actual_net = ZERO
     timing_variance = ZERO
     permanent_variance = ZERO
-    sum_abs_err = ZERO
-    sum_abs_forecast = ZERO
+    sum_abs_perm = ZERO
+    receipt_fcst_adj = ZERO
+    disb_fcst_adj = ZERO
 
     for item in scenario.variance_items:
         raw_diff = item.actual - item.forecast
         var = raw_diff if item.category == "Receipts" else -raw_diff
         items.append(VarianceSummaryItem(**item.model_dump(), variance=var))
-        sign = Decimal("1") if item.category == "Receipts" else Decimal("-1")
-        total_forecast_net += sign * item.forecast
-        total_actual_net += sign * item.actual
         if item.variance_type == "timing":
             timing_variance += var
         else:
             permanent_variance += var
-        sum_abs_err += abs(item.actual - item.forecast)
-        sum_abs_forecast += abs(item.forecast)
+            sum_abs_perm += abs(var)
+        if item.category == "Receipts":
+            receipt_fcst_adj += item.forecast - item.actual
+        else:
+            disb_fcst_adj += item.forecast - item.actual
 
-    if sum_abs_forecast > ZERO:
-        raw_acc = float((Decimal("1") - (sum_abs_err / sum_abs_forecast)) * Decimal("100"))
-        accuracy = max(0.0, min(100.0, round(raw_acc, 1)))
+    net_variance = timing_variance + permanent_variance
+    w1_w2_fcst_op_cf = w1_w2_actual_op_cf - net_variance
+    w1_w2_fcst_gross = abs(w1_w2_actual_receipts + receipt_fcst_adj) + abs(
+        w1_w2_actual_disb + disb_fcst_adj
+    )
+
+    if w1_w2_fcst_gross > ZERO:
+        perm_acc = float((Decimal("1") - (sum_abs_perm / w1_w2_fcst_gross)) * Decimal("100"))
+        gross_acc = float(
+            (Decimal("1") - ((abs(timing_variance) + sum_abs_perm) / w1_w2_fcst_gross))
+            * Decimal("100")
+        )
+        perm_pct = max(0.0, min(100.0, round(perm_acc, 1)))
+        gross_pct = max(0.0, min(100.0, round(gross_acc, 1)))
     else:
-        accuracy = 100.0
+        perm_pct = 100.0
+        gross_pct = 100.0
 
     return VarianceSummary(
         items=items,
-        total_forecast_net=total_forecast_net,
-        total_actual_net=total_actual_net,
-        net_variance=total_actual_net - total_forecast_net,
+        total_w1_w2_actual_op_cf=w1_w2_actual_op_cf,
+        total_w1_w2_forecast_op_cf=w1_w2_fcst_op_cf,
+        total_w1_w2_forecast_gross_volume=w1_w2_fcst_gross,
+        net_variance=net_variance,
         timing_variance=timing_variance,
         permanent_variance=permanent_variance,
-        forecast_accuracy_pct=accuracy,
+        permanent_accuracy_pct=perm_pct,
+        total_w1_w2_gross_accuracy_pct=gross_pct,
     )
 
 
@@ -99,13 +142,30 @@ def run_cash_flow_model(
     and stress lever combination.
     """
     active_levers = levers or StressLevers()
-    shock_factor = 100 + max(-30, min(20, int(active_levers.billings_shock_pct)))
+    shock_delta = max(-30, min(20, int(active_levers.billings_shock_pct)))
+    shock_factor = 100 + shock_delta
     slip = active_levers.ar_slip_weeks
     draw = min(scenario.revolver_capacity, max(ZERO, _q(active_levers.revolver_draw)))
 
     stressed: list[WeeklyEventInput] = [w.model_copy(deep=True) for w in scenario.weeks]
 
-    # 1a. Enterprise A/R collection slip on forecast weeks (W3..W13)
+    # 1a. Billings shock % on forecast weeks (W3..W13):
+    # - New billings & monthly Stripe scale W3..W13
+    # - Enterprise A/R receipts scale W7..W13 (Net-30 lag)
+    # - In-quarter SaaS revenue ramps gradually (0% at idx=1 -> 20% of shock by W13)
+    if shock_delta != 0:
+        for i, w in enumerate(stressed):
+            if w.is_actual:
+                continue
+            w.new_billings_to_deferred = scale_half_up(w.new_billings_to_deferred, shock_factor, 100)
+            w.smb_stripe_collected = scale_half_up(w.smb_stripe_collected, shock_factor, 100)
+            if w.week >= 7:
+                w.enterprise_ar_collected = scale_half_up(w.enterprise_ar_collected, shock_factor, 100)
+            rev_delta_pct = int((shock_delta * (i - 1) * 20) / 1100)
+            if rev_delta_pct != 0:
+                w.recognized_saas_rev = scale_half_up(w.recognized_saas_rev, 100 + rev_delta_pct, 100)
+
+    # 1b. Enterprise A/R collection slip on forecast weeks (W3..W13)
     if slip > 0:
         shifted_ent = [ZERO] * 13
         for i, w in enumerate(stressed):
@@ -118,16 +178,6 @@ def run_cash_flow_model(
         for i, w in enumerate(stressed):
             if not w.is_actual:
                 w.enterprise_ar_collected = shifted_ent[i]
-
-    # 1b. Billings shock % on forecast weeks
-    if shock_factor != 100:
-        rev_factor = 100 + int((shock_factor - 100) / 4)
-        for w in stressed:
-            if w.is_actual:
-                continue
-            w.new_billings_to_deferred = scale_half_up(w.new_billings_to_deferred, shock_factor, 100)
-            w.smb_stripe_collected = scale_half_up(w.smb_stripe_collected, shock_factor, 100)
-            w.recognized_saas_rev = scale_half_up(w.recognized_saas_rev, rev_factor, 100)
 
     # 1c. Spend & AP conservation on forecast weeks
     if active_levers.spend_mode == "defer_ap_2w":
@@ -146,20 +196,25 @@ def run_cash_flow_model(
         for w in stressed:
             if w.is_actual:
                 continue
-            w.payroll_expense = scale_half_up(w.payroll_expense, 92, 100)
-            w.payroll_cash_paid = scale_half_up(w.payroll_cash_paid, 92, 100)
+            if w.week >= 7:
+                w.payroll_expense = scale_half_up(w.payroll_expense, 92, 100)
+                w.payroll_cash_paid = scale_half_up(w.payroll_cash_paid, 92, 100)
             w.critical_vendor_expense = scale_half_up(w.critical_vendor_expense, 85, 100)
-            w.critical_vendor_ap_paid = scale_half_up(w.critical_vendor_ap_paid, 85, 100)
             w.discretionary_vendor_expense = scale_half_up(w.discretionary_vendor_expense, 85, 100)
-            w.discretionary_vendor_ap_paid = scale_half_up(w.discretionary_vendor_ap_paid, 85, 100)
+            if w.week >= 6:
+                w.critical_vendor_ap_paid = scale_half_up(w.critical_vendor_ap_paid, 85, 100)
+                w.discretionary_vendor_ap_paid = scale_half_up(
+                    w.discretionary_vendor_ap_paid, 85, 100
+                )
 
-    # 1d. Monthly revolver interest paid in W8 & W12 (Operating CF per ASC 230-10-45-17)
+    # 1d. Monthly revolver interest paid in W8 & W12 (Operating CF per ASC 230-10-45-17(d))
     monthly_revolver_interest = (
         scale_half_up(draw, scenario.revolver_annual_rate_bps, 120_000) if draw > ZERO else ZERO
     )
 
     opening_bs = _build_bs_snapshot(scenario.opening_bs)
     cur_cash = opening_bs.cash
+    cur_restricted = opening_bs.restricted_cash
     cur_gross_ar = opening_bs.gross_ar
     cur_allowance = opening_bs.allowance
     cur_unbilled = opening_bs.unbilled_ar
@@ -233,7 +288,6 @@ def run_cash_flow_model(
             )
         )
 
-        # Double-entry P&L and Balance Sheet rollforward
         week_rev = w.recognized_saas_rev + w.recognized_hardware_rev + w.unbilled_accrued
         week_cogs = w.hardware_cogs
         week_opex = (
@@ -281,6 +335,7 @@ def run_cash_flow_model(
     ending_bs = _build_bs_snapshot(
         OpeningBalanceSheet(
             cash=cur_cash,
+            restricted_cash=cur_restricted,
             gross_ar=cur_gross_ar,
             allowance=cur_allowance,
             unbilled_ar=cur_unbilled,
@@ -323,7 +378,7 @@ def run_cash_flow_model(
         is_covenant_breach=last_w.is_covenant_breach,
     )
 
-    # Independent Indirect Statement of Cash Flows (ASC 230)
+    # Independent Indirect Statement of Cash Flows (ASC 230) with gross Investing & Financing
     gross_profit = total_rev - total_cogs
     gaap_ni = gross_profit - total_opex - total_interest_exp
     total_non_cash = total_da + total_sbc + total_bad_debt
@@ -346,8 +401,10 @@ def run_cash_flow_model(
     )
 
     ind_op = gaap_ni + total_non_cash + total_wc
-    ind_inv = -(ending_bs.fixed_assets_net - opening_bs.fixed_assets_net + total_da)
+    capex_paid = ending_bs.fixed_assets_net - opening_bs.fixed_assets_net + total_da
+    ind_inv = -capex_paid
     ind_fin = ending_bs.debt - opening_bs.debt
+    gross_fin_diff = (totals.revolver_draw - totals.debt_principal) - ind_fin
     ind_net = ind_op + ind_inv + ind_fin
     ind_end_cash = opening_bs.cash + ind_net
 
@@ -371,16 +428,25 @@ def run_cash_flow_model(
         wc_deferred_rev=wc_deferred_rev,
         total_working_capital=total_wc,
         operating_cash_flow=ind_op,
+        capex_cash_paid=capex_paid,
         investing_cash_flow=ind_inv,
+        revolver_draw=totals.revolver_draw,
+        debt_principal_repaid=totals.debt_principal,
         financing_cash_flow=ind_fin,
         net_cash_change=ind_net,
         opening_cash=opening_bs.cash,
         ending_cash=ind_end_cash,
+        restricted_cash=cur_restricted,
+        opening_cash_and_restricted=opening_bs.total_cash_and_restricted,
+        ending_cash_and_restricted=ending_bs.total_cash_and_restricted,
+        cash_paid_interest=totals.interest_disb,
+        cash_paid_taxes=ZERO,
+        non_cash_capex_in_ap=ZERO,
     )
 
     op_diff = totals.operating_cash_flow - indirect.operating_cash_flow
     inv_diff = totals.investing_cash_flow - indirect.investing_cash_flow
-    fin_diff = totals.financing_cash_flow - indirect.financing_cash_flow
+    fin_diff = (totals.financing_cash_flow - indirect.financing_cash_flow) + gross_fin_diff
     end_diff = totals.ending_cash - indirect.ending_cash
     tie_out = CashFlowTieOut(
         operating_diff=op_diff,
@@ -401,18 +467,27 @@ def run_cash_flow_model(
 
     min_row = min(direct_weeks, key=lambda r: r.ending_cash)
     breach_weeks = [r.week for r in direct_weeks if r.is_covenant_breach]
-    avg_weekly_burn = _q(totals.operating_cash_flow / Decimal("13"))
+
+    pre_fin_fcf = totals.operating_cash_flow + totals.investing_cash_flow - totals.debt_principal
+    avg_weekly_burn = _q(pre_fin_fcf / Decimal("13"))
     runway_weeks = (
         max(0, int((last_w.ending_cash / abs(avg_weekly_burn)).to_integral_value(rounding=ROUND_HALF_UP)))
         if avg_weekly_burn < ZERO
         else None
     )
+    total_runway_w0 = None if runway_weeks is None else 13 + runway_weeks
+
+    pre_default_blocked = draw > ZERO and (
+        opening_bs.cash < scenario.covenant_min_cash or any(w <= 3 for w in breach_weeks)
+    )
+    asc470_alert = len(breach_weeks) > 0 and ending_bs.debt > ZERO
+    asc205_alert = asc470_alert or (total_runway_w0 is not None and total_runway_w0 < 52)
 
     return CashFlowResult(
         scenario_id=scenario.id,
         levers=StressLevers(
             ar_slip_weeks=active_levers.ar_slip_weeks,
-            billings_shock_pct=active_levers.billings_shock_pct,
+            billings_shock_pct=shock_delta,
             spend_mode=active_levers.spend_mode,
             revolver_draw=draw,
         ),
@@ -422,18 +497,24 @@ def run_cash_flow_model(
         opening_bs=opening_bs,
         ending_bs=ending_bs,
         tie_out=tie_out,
-        variance=_compute_variance(scenario),
+        variance=_compute_variance(scenario, direct_weeks),
         kpis=LiquidityKpis(
             starting_cash=opening_bs.cash,
             ending_cash=last_w.ending_cash,
+            restricted_cash=cur_restricted,
             min_cash=min_row.ending_cash,
             min_cash_week=min_row.week,
             covenant_min_cash=scenario.covenant_min_cash,
             covenant_breach_weeks=breach_weeks,
+            pre_default_draw_blocked=pre_default_blocked,
+            asc470_current_reclass_alert=asc470_alert,
+            asc205_going_concern_alert=asc205_alert,
             total_operating_cf=totals.operating_cash_flow,
+            pre_financing_fcf=pre_fin_fcf,
             gaap_net_income=gaap_ni,
             cash_vs_gaap_gap=totals.operating_cash_flow - gaap_ni,
-            avg_weekly_operating_burn=avg_weekly_burn,
+            avg_weekly_net_burn=avg_weekly_burn,
             implied_runway_weeks=runway_weeks,
+            total_runway_from_w0_weeks=total_runway_w0,
         ),
     )

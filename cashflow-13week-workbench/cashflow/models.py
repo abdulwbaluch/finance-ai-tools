@@ -6,6 +6,14 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 SpendMode = Literal["normal", "defer_ap_2w", "freeze_hiring_cut_cloud"]
+DirectMetricKey = Literal[
+    "enterprise_receipts",
+    "smb_stripe_receipts",
+    "payroll_disb",
+    "critical_vendor_disb",
+    "discretionary_ap_disb",
+    "oem_inventory_disb",
+]
 
 
 class StressLevers(BaseModel):
@@ -17,6 +25,7 @@ class StressLevers(BaseModel):
 
 class OpeningBalanceSheet(BaseModel):
     cash: Decimal
+    restricted_cash: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
     gross_ar: Decimal
     allowance: Decimal = Field(default=Decimal("0.00"), ge=Decimal("0.00"))
     unbilled_ar: Decimal = Decimal("0.00")
@@ -64,6 +73,7 @@ class WeeklyEventInput(BaseModel):
 class VarianceLineItem(BaseModel):
     week: int
     category: Literal["Receipts", "Disbursements"]
+    direct_key: DirectMetricKey
     line_item: str
     forecast: Decimal
     actual: Decimal
@@ -81,6 +91,7 @@ class CashFlowScenario(BaseModel):
     revolver_capacity: Decimal
     revolver_annual_rate_bps: int = 900
     covenant_note: str
+    restricted_cash_note: str
     opening_bs: OpeningBalanceSheet
     weeks: list[WeeklyEventInput]
     variance_items: list[VarianceLineItem]
@@ -132,15 +143,25 @@ class IndirectCashFlow(BaseModel):
     wc_deferred_rev: Decimal
     total_working_capital: Decimal
     operating_cash_flow: Decimal
+    capex_cash_paid: Decimal
     investing_cash_flow: Decimal
+    revolver_draw: Decimal
+    debt_principal_repaid: Decimal
     financing_cash_flow: Decimal
     net_cash_change: Decimal
     opening_cash: Decimal
     ending_cash: Decimal
+    restricted_cash: Decimal
+    opening_cash_and_restricted: Decimal
+    ending_cash_and_restricted: Decimal
+    cash_paid_interest: Decimal
+    cash_paid_taxes: Decimal
+    non_cash_capex_in_ap: Decimal
 
 
 class BalanceSheetSnapshot(OpeningBalanceSheet):
     net_ar: Decimal
+    total_cash_and_restricted: Decimal
     total_assets: Decimal
     total_liabilities: Decimal
     total_equity: Decimal
@@ -163,26 +184,34 @@ class VarianceSummaryItem(VarianceLineItem):
 
 class VarianceSummary(BaseModel):
     items: list[VarianceSummaryItem]
-    total_forecast_net: Decimal
-    total_actual_net: Decimal
+    total_w1_w2_actual_op_cf: Decimal
+    total_w1_w2_forecast_op_cf: Decimal
+    total_w1_w2_forecast_gross_volume: Decimal
     net_variance: Decimal
     timing_variance: Decimal
     permanent_variance: Decimal
-    forecast_accuracy_pct: float
+    permanent_accuracy_pct: float
+    total_w1_w2_gross_accuracy_pct: float
 
 
 class LiquidityKpis(BaseModel):
     starting_cash: Decimal
     ending_cash: Decimal
+    restricted_cash: Decimal
     min_cash: Decimal
     min_cash_week: int
     covenant_min_cash: Decimal
     covenant_breach_weeks: list[int]
+    pre_default_draw_blocked: bool
+    asc470_current_reclass_alert: bool
+    asc205_going_concern_alert: bool
     total_operating_cf: Decimal
+    pre_financing_fcf: Decimal
     gaap_net_income: Decimal
     cash_vs_gaap_gap: Decimal
-    avg_weekly_operating_burn: Decimal
+    avg_weekly_net_burn: Decimal
     implied_runway_weeks: Optional[int]
+    total_runway_from_w0_weeks: Optional[int]
 
 
 class CashFlowResult(BaseModel):
