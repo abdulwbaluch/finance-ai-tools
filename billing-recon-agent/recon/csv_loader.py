@@ -43,6 +43,7 @@ def load_close_from_csvs(
             invoice_id=str(r["invoice_id"]).strip(),
             customer_name=str(r["customer_name"]).strip(),
             invoice_date=date.fromisoformat(str(r["invoice_date"]).strip()),
+            due_date=_opt_date(r.get("due_date")),
             currency=_opt_str(r.get("currency")) or "USD",
             invoice_amount=_dec(r["invoice_amount"]),
             status=(_opt_str(r.get("status")) or "paid").lower(),  # type: ignore[arg-type]

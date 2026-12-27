@@ -672,6 +672,7 @@ def run_reconciliation_engine(
         for inv in dataset.invoices
         if inv.status == "open" and inv.invoice_id not in matched_sync_gap_invoice_ids
     ]
+    matched_unapplied_wire_invoice_ids: set[str] = set()
 
     for ue in unapplied_entries:
         match = _find_exact_invoice_subset(ue.credit, ue.memo, remaining_open_invoices)
@@ -679,6 +680,7 @@ def run_reconciliation_engine(
         if match:
             matched_invs, conf, is_ambiguous, cand_count = match
             inv_ids = [i.invoice_id for i in matched_invs]
+            matched_unapplied_wire_invoice_ids.update(inv_ids)
             inv_breakdown = " + ".join(f"{i.invoice_id} (${i.invoice_amount:,.2f})" for i in matched_invs)
             customer = matched_invs[0].customer_name
             ai_info = AiTriageSuggestion(
@@ -776,14 +778,39 @@ def run_reconciliation_engine(
     def net_cr_minus_dr(code: str, include_posted: bool) -> Decimal:
         return q(-net_dr_minus_cr(code, include_posted))
 
+    # Legitimate current open Net-30 A/R (not yet due at period end) is excluded from expected current-month collections
+    normal_open_ar_invoices = [
+        inv
+        for inv in dataset.invoices
+        if inv.status == "open"
+        and inv.due_date is not None
+        and inv.due_date > dataset.period_end
+        and inv.invoice_id not in matched_sync_gap_invoice_ids
+        and inv.invoice_id not in matched_unapplied_wire_invoice_ids
+    ]
+    normal_open_ar_ids = {inv.invoice_id for inv in normal_open_ar_invoices}
+    normal_open_ar = q(sum((inv.invoice_amount for inv in normal_open_ar_invoices), ZERO))
+    if normal_open_ar > ZERO:
+        audit_trail.append(
+            f"Excluded {len(normal_open_ar_invoices)} current Net-30 open A/R invoice(s) "
+            f"(${normal_open_ar:,.2f}, not yet due) from current-month expected cash & A/R collections."
+        )
+
+    chargebee_total_billed = q(sum((inv.invoice_amount for inv in dataset.invoices), ZERO))
     direct_wire_cash = q(
         sum(
-            (inv.invoice_amount for inv in dataset.invoices if inv.payment_channel in ("wire", "ach")),
+            (
+                inv.invoice_amount
+                for inv in dataset.invoices
+                if inv.payment_channel in ("wire", "ach") and inv.invoice_id not in normal_open_ar_ids
+            ),
             ZERO,
         )
     )
     expected_cash = q(sum(stripe_payout_nets.values(), ZERO) + direct_wire_cash)
-    expected_ar_cleared = q(sum((inv.invoice_amount for inv in dataset.invoices), ZERO))
+    expected_ar_cleared = q(
+        sum((inv.invoice_amount for inv in dataset.invoices if inv.invoice_id not in normal_open_ar_ids), ZERO)
+    )
     expected_all_fees = q(
         sum((t.processing_fee for t in dataset.stripe_transactions if t.txn_type == "charge"), ZERO)
     )
@@ -845,7 +872,8 @@ def run_reconciliation_engine(
         period_label=dataset.period_label,
         period_end=dataset.period_end,
         fx_dust_tolerance=q(policy.fx_dust_tolerance),
-        chargebee_total_billed=expected_ar_cleared,
+        chargebee_total_billed=chargebee_total_billed,
+        normal_open_ar=normal_open_ar,
         stripe_and_wire_expected_cash=expected_cash,
         expected_in_transit_clearing=expected_in_transit_clearing,
         erp_pre_approval_cash=net_dr_minus_cr("1000", False),

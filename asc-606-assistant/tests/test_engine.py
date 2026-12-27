@@ -47,24 +47,70 @@ def test_hybrid_bundle_ssp_allocation_and_distinct_override():
     assert any("overrode" in line.lower() for line in distinct_res.audit_trail)
 
 
-def test_enterprise_ramp_creates_unbilled_ar_contract_asset_and_flags():
+def test_enterprise_ramp_default_enforces_tfc_zero_contract_asset():
     contract = SAMPLE_CONTRACTS["enterprise-ramp"]
+    # Default enforce_tfc=True: ASC 606-10-25-3 blocks cross-year ramp straight-lining ($0.00 Contract Asset)
     result = run_asc606_engine(contract, ControllerOverrides(proration_method="equal_monthly"))
 
-    # $180k / 24 months = $7,500/mo. Year 1 billed $60k -> by Dec 2026 recognized $90k -> $30k Unbilled A/R Contract Asset!
+    assert result.tfc_enforced is True
     dec_2026 = next(r for r in result.waterfall if r.period == "2026-12")
-    assert dec_2026.ending_contract_asset == Decimal("30000.00")
-    assert dec_2026.ending_contract_liability == Decimal("0.00")
+    assert dec_2026.total_recognized == Decimal("5000.00")
+    assert dec_2026.ending_contract_asset == Decimal("0.00")
+    assert all(r.ending_contract_asset == Decimal("0.00") for r in result.waterfall)
 
-    # Jan 2027 bills $120k -> clears $30k Unbilled A/R and leaves Deferred Revenue ($90k - $7.5k = $82.5k)
     jan_2027 = next(r for r in result.waterfall if r.period == "2027-01")
-    assert jan_2027.ending_contract_asset == Decimal("0.00")
-    assert jan_2027.ending_contract_liability == Decimal("82500.00")
+    assert jan_2027.total_recognized == Decimal("10000.00")
+    assert jan_2027.ending_contract_liability == Decimal("110000.00")
 
     flag_codes = {f.code for f in result.flags}
     assert "TERM_FOR_CONVENIENCE" in flag_codes
     assert "MATERIAL_RIGHT_RENEWAL" in flag_codes
     assert result.tie_out.passed is True
+
+
+def test_enterprise_ramp_pro_forma_creates_1260_contract_asset_and_gaap_hold():
+    contract = SAMPLE_CONTRACTS["enterprise-ramp"]
+    # Pro Forma mode (enforce_tfc=False): illustrates 1260 Contract Asset under GAAP Hold
+    result = run_asc606_engine(
+        contract, ControllerOverrides(proration_method="equal_monthly", enforce_tfc=False)
+    )
+
+    assert result.tfc_enforced is False
+    assert any("25-3" in reason for reason in result.gaap_hold_reasons)
+
+    # $180k / 24 months = $7,500/mo. Year 1 billed $60k -> by Dec 2026 recognized $90k -> $30k 1260 Contract Asset
+    dec_2026 = next(r for r in result.waterfall if r.period == "2026-12")
+    assert dec_2026.ending_contract_asset == Decimal("30000.00")
+    assert dec_2026.ending_contract_liability == Decimal("0.00")
+    assert any(j.account_code == "1260" and "45-3" in j.account_name for j in result.journal_entries)
+    assert not any(j.account_code == "1250" for j in result.journal_entries)
+
+    # Jan 2027 bills $120k -> clears $30k 1260 Contract Asset and leaves Deferred Revenue ($90k - $7.5k = $82.5k)
+    jan_2027 = next(r for r in result.waterfall if r.period == "2027-01")
+    assert jan_2027.ending_contract_asset == Decimal("0.00")
+    assert jan_2027.ending_contract_liability == Decimal("82500.00")
+    assert result.tie_out.passed is True
+
+
+def test_principal_vs_agent_does_not_use_mechanical_two_of_three_vote():
+    contract = SAMPLE_CONTRACTS["principal-agent"]
+    # Toggling 2 of 3 qualitative 55-39 indicators alone must NOT mechanically flip Agent -> Principal
+    res = run_asc606_engine(
+        contract,
+        ControllerOverrides(
+            principal_indicator_overrides={
+                "oem_scanners": {
+                    "primary_fulfillment_responsibility": True,
+                    "inventory_risk": True,
+                    "pricing_discretion": False,
+                }
+            }
+        ),
+    )
+    assert res.effective_transaction_price == Decimal("80000.00")
+    assert res.partner_passthrough_total == Decimal("32000.00")
+    assert any("holistically" in line.lower() for line in res.audit_trail)
+    assert res.tie_out.passed is True
 
 
 def test_principal_vs_agent_gross_vs_net_toggle():

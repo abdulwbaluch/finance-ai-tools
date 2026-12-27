@@ -215,3 +215,18 @@ def test_ambiguous_duplicate_amount_wire_flags_manual_review():
     assert ai_excs[0].ai_triage is not None
     assert ai_excs[0].ai_triage.deterministic_sum_verified is False
     assert ai_excs[0].ai_triage.confidence_pct <= 60
+
+
+def test_legitimate_open_net30_ar_not_flagged_and_ties_all_gl_accounts():
+    # Jan 2026 carries CB-2026-1015 ($22,000, due Feb 24); Mar 2026 carries CB-2026-3005 ($18,500, due Apr 25)
+    jan = run_reconciliation_engine(SAMPLE_CLOSES["jan-2026-messy"])
+    assert jan.normal_open_ar == Decimal("22000.00")
+    assert jan.chargebee_total_billed == Decimal("165500.00")
+    assert not any("1015" in e.id or "1015" in e.title for e in jan.exceptions)
+
+    mar = run_reconciliation_engine(SAMPLE_CLOSES["mar-2026-clean"])
+    assert mar.normal_open_ar == Decimal("18500.00")
+    assert mar.chargebee_total_billed == Decimal("130500.00")
+    assert mar.exceptions == []
+    assert mar.fully_reconciled is True
+    assert all(g.remaining_variance == ZERO for g in mar.gl_tie_outs)

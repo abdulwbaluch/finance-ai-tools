@@ -44,6 +44,8 @@ JAN_2026_MESSY = CloseDataset(
         ChargebeeInvoice(invoice_id="CB-2026-1012", customer_name="Northridge Holdings LLC", invoice_date=date(2026, 1, 10), invoice_amount=_d("8000.00"), status="open", payment_channel="wire"),
         ChargebeeInvoice(invoice_id="CB-2026-1013", customer_name="Northridge Holdings LLC", invoice_date=date(2026, 1, 12), invoice_amount=_d("6500.00"), status="open", payment_channel="wire"),
         ChargebeeInvoice(invoice_id="CB-2026-1014", customer_name="Beacon Biotech", invoice_date=date(2026, 1, 15), invoice_amount=_d("18000.00"), status="paid", payment_channel="wire"),
+        # Legitimate current Net-30 open A/R (billed Jan 25, due Feb 24 - excluded from Jan expected cash)
+        ChargebeeInvoice(invoice_id="CB-2026-1015", customer_name="Pinnacle Manufacturing", invoice_date=date(2026, 1, 25), due_date=date(2026, 2, 24), invoice_amount=_d("22000.00"), status="open", payment_channel="wire"),
     ],
     stripe_transactions=[
         # PO1 (settled Jan 12)
@@ -154,6 +156,8 @@ MAR_2026_CLEAN = CloseDataset(
         ChargebeeInvoice(invoice_id="CB-2026-3002", customer_name="Stratos Robotics", invoice_date=date(2026, 3, 12), invoice_amount=_d("28000.00"), status="paid", payment_channel="stripe", stripe_charge_id="ch_3002"),
         ChargebeeInvoice(invoice_id="CB-2026-3003", customer_name="Meridian Systems", invoice_date=date(2026, 3, 18), invoice_amount=_d("22000.00"), status="paid", payment_channel="stripe", stripe_charge_id="ch_3003"),
         ChargebeeInvoice(invoice_id="CB-2026-3004", customer_name="Beacon Biotech", invoice_date=date(2026, 3, 21), invoice_amount=_d("30000.00"), status="paid", payment_channel="wire"),
+        # Legitimate current Net-30 open A/R (billed Mar 26, due Apr 25 - zero false positive)
+        ChargebeeInvoice(invoice_id="CB-2026-3005", customer_name="Pinnacle Manufacturing", invoice_date=date(2026, 3, 26), due_date=date(2026, 4, 25), invoice_amount=_d("18500.00"), status="open", payment_channel="wire"),
     ],
     stripe_transactions=[
         StripeTransaction(txn_id="ch_3001", txn_type="charge", created_date=date(2026, 3, 4), customer_name="Acme Logistics Inc.", invoice_id="CB-2026-3001", payout_id="po_202603_02", payout_date=date(2026, 3, 10), gross_amount=_d("32000.00"), processing_fee=_d("928.30"), fx_fee_or_spread=_d("0.00"), net_amount=_d("31071.70")),

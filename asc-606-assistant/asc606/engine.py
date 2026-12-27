@@ -117,36 +117,41 @@ def _effective_is_principal(
     if not pa.applicable:
         return True
 
-    # Apply indicator-level overrides if supplied
+    # Control governs under ASC 606-10-55-37; 55-39 indicators are qualitative evidence, never a mechanical vote.
+    base_principal = pa.is_principal
+
     ind_ov = overrides.principal_indicator_overrides.get(pob.id)
     if ind_ov:
         p1 = ind_ov.get("primary_fulfillment_responsibility", pa.primary_fulfillment_responsibility)
         p2 = ind_ov.get("inventory_risk", pa.inventory_risk)
         p3 = ind_ov.get("pricing_discretion", pa.pricing_discretion)
-        score = int(p1) + int(p2) + int(p3)
-        computed = score >= 2
-        if computed != pa.is_principal:
+        if (
+            p1 != pa.primary_fulfillment_responsibility
+            or p2 != pa.inventory_risk
+            or p3 != pa.pricing_discretion
+        ):
             audit_trail.append(
-                f"Controller updated ASC 606-10-55-39 control indicators for '{pob.name}' "
-                f"(score {score}/3) -> {'Principal (Gross)' if computed else 'Agent (Net)'}."
+                f"Controller documented ASC 606-10-55-39 qualitative indicators for '{pob.name}' "
+                f"(Fulfillment: {'In-house' if p1 else 'Third-party'}, "
+                f"Inventory Risk: {'Yes' if p2 else 'No'}, "
+                f"Pricing Discretion: {'Yes' if p3 else 'No'}). "
+                "Evaluated holistically under ASC 606-10-55-37 rather than by majority vote."
             )
-    else:
-        computed = pa.is_principal
 
     if pob.id in overrides.principal_override:
         forced = overrides.principal_override[pob.id]
-        if forced != computed:
+        if forced != base_principal:
             audit_trail.append(
-                f"Controller explicitly set '{pob.name}' judgment under ASC 606-10-55-37 to "
-                f"{'Principal (Gross)' if forced else 'Agent (Net)'} (overriding indicator score)."
+                f"Controller set '{pob.name}' control conclusion under ASC 606-10-55-37 to "
+                f"{'Principal (Gross + COGS)' if forced else 'Agent (Net Commission)'}."
             )
         else:
             audit_trail.append(
-                f"Controller confirmed '{pob.name}' judgment under ASC 606-10-55-37: "
-                f"{'Principal (Gross)' if forced else 'Agent (Net)'}."
+                f"Controller confirmed '{pob.name}' control conclusion under ASC 606-10-55-37: "
+                f"{'Principal (Gross + COGS)' if forced else 'Agent (Net Commission)'}."
             )
         return forced
-    return computed
+    return base_principal
 
 
 def _collect_flags(
@@ -154,6 +159,7 @@ def _collect_flags(
     allocated: list[AllocatedObligation],
     overrides: ControllerOverrides,
     amendment_treatment: str | None,
+    tfc_enforced: bool = False,
 ) -> list[GaapFlag]:
     flags: list[GaapFlag] = []
 
@@ -166,11 +172,21 @@ def _collect_flags(
                 code="TERM_FOR_CONVENIENCE",
                 severity=severity,
                 asc_reference="ASC 606-10-25-3 / 25-4",
-                title="Termination for Convenience Detected",
+                title=(
+                    "Termination for Convenience Enforced (ASC 606-10-25-3)"
+                    if tfc_enforced
+                    else "Termination for Convenience Detected (GAAP Hold)"
+                ),
                 detail=(
-                    f"Contract permits {notice} termination"
-                    + (" with pro-rata refund of prepaid fees. " if contract.termination_refund_pro_rata else ". ")
-                    + "Evaluate whether enforceable contract term is truncated to the notice period (no substantive termination penalty)."
+                    f"Contract permits {notice} termination with pro-rata refund and no substantive penalty. "
+                    "Cross-year straight-lining and 1260 Contract Asset are blocked ($0.00 Contract Asset); "
+                    "unearned prepaid fees beyond the notice window represent refundable deposits (ASC 606-10-45-2 / 32-10)."
+                    if tfc_enforced
+                    else (
+                        f"Contract permits {notice} termination"
+                        + (" with pro-rata refund of prepaid fees. " if contract.termination_refund_pro_rata else ". ")
+                        + "GAAP Hold: pro-forma multi-year ramp assumes Legal excises TFC or adds a substantive termination penalty prior to posting."
+                    )
                 ),
                 source_quote=contract.termination_quote,
                 requires_controller_signoff=True,
@@ -417,6 +433,34 @@ def run_asc606_engine(
             )
         total_effective_tx_price = q2(total_base_transaction_price + am.incremental_consideration)
 
+    has_refundable_tfc = bool(contract.termination_for_convenience and contract.termination_refund_pro_rata)
+    tfc_enforced = has_refundable_tfc and ov.enforce_tfc
+    gaap_hold_reasons: list[str] = []
+
+    if has_refundable_tfc:
+        notice_days = contract.termination_notice_days or 30
+        if tfc_enforced:
+            audit_trail.append(
+                f"Enforced ASC 606-10-25-3 ({notice_days}-day TFC with pro-rata refund): blocked cross-year ramp "
+                "straight-lining and 1260 Contract Asset; revenue capped per enforceable billing tranche ($0.00 Contract Asset)."
+            )
+        else:
+            gaap_hold_reasons.append(
+                f"Unresolved {notice_days}-day TFC with pro-rata refund (ASC 606-10-25-3)"
+            )
+            audit_trail.append(
+                "GAAP Hold (ASC 606-10-25-3): Controller selected Pro Forma 24-Mo Ramp illustrating 1260 Contract Asset "
+                "assuming TFC is excised or paired with a substantive termination penalty."
+            )
+
+    if contract.renewal_discount_pct is not None and contract.renewal_discount_pct >= Decimal("20"):
+        gaap_hold_reasons.append(
+            f"Unquantified Material Right ({contract.renewal_discount_pct}% renewal discount, ASC 606-10-55-42)"
+        )
+
+    any_agent_passthrough_preview = partner_passthrough_total > ZERO
+    sorted_milestones = sorted(contract.billing_schedule, key=lambda b: b.invoice_date)
+
     for alloc in allocated:
         if contract.amendment and contract.amendment.target_pob_id == alloc.id and amendment_treatment:
             am = contract.amendment
@@ -496,6 +540,35 @@ def run_asc606_engine(
             if alloc.recognition_pattern == "point_in_time":
                 rec_date = alloc.delivery_date or alloc.start_date
                 pob_schedules[alloc.id] = {month_key(rec_date): alloc.allocated_price}
+            elif (
+                tfc_enforced
+                and len(allocated) == 1
+                and len(sorted_milestones) >= 2
+                and q2(
+                    sum(
+                        (
+                            q2(b.amount - (b.partner_passthrough_amount if any_agent_passthrough_preview else ZERO))
+                            for b in sorted_milestones
+                        ),
+                        ZERO,
+                    )
+                )
+                == alloc.allocated_price
+            ):
+                # ASC 606-10-25-3 / 25-4: Enforceable rights do not extend across future unbilled ramp years
+                tranche_schedule: dict[str, Decimal] = {}
+                for idx, b in enumerate(sorted_milestones):
+                    rev_amt = q2(b.amount - (b.partner_passthrough_amount if any_agent_passthrough_preview else ZERO))
+                    win_start = max(b.invoice_date, alloc.start_date)
+                    win_end = (
+                        sorted_milestones[idx + 1].invoice_date - timedelta(days=1)
+                        if idx < len(sorted_milestones) - 1
+                        else alloc.end_date
+                    )
+                    sub = prorate_amount(rev_amt, win_start, max(win_start, win_end), ov.proration_method)
+                    for k, v in sub.items():
+                        tranche_schedule[k] = q2(tranche_schedule.get(k, ZERO) + v)
+                pob_schedules[alloc.id] = tranche_schedule
             else:
                 pob_schedules[alloc.id] = prorate_amount(
                     alloc.allocated_price, alloc.start_date, alloc.end_date, ov.proration_method
@@ -610,11 +683,11 @@ def run_asc606_engine(
                         JournalEntryLine(
                             period=mk,
                             entry_type="Billing",
-                            account_code="1250",
-                            account_name="Unbilled A/R (Contract Asset)",
+                            account_code="1260",
+                            account_name="Contract Asset (ASC 606-10-45-3)",
                             debit=ZERO,
                             credit=clear_unbilled,
-                            memo="Reclassify billed portion of previously recognized ramp revenue",
+                            memo="Reclassify billed portion of previously recognized ramp Contract Asset",
                         )
                     )
                 if to_deferred > ZERO:
@@ -658,11 +731,11 @@ def run_asc606_engine(
                         JournalEntryLine(
                             period=mk,
                             entry_type=entry_label,
-                            account_code="1250",
-                            account_name="Unbilled A/R (Contract Asset)",
+                            account_code="1260",
+                            account_name="Contract Asset (ASC 606-10-45-3)",
                             debit=to_unbilled,
                             credit=ZERO,
-                            memo=f"Record Contract Asset where recognized revenue exceeds billings ({mk})",
+                            memo=f"Record 45-3 Contract Asset where recognized ramp revenue exceeds billings ({mk})",
                         )
                     )
 
@@ -751,11 +824,11 @@ def run_asc606_engine(
                         JournalEntryLine(
                             period=mk,
                             entry_type=entry_label,
-                            account_code="1250",
-                            account_name="Unbilled A/R (Contract Asset)",
+                            account_code="1260",
+                            account_name="Contract Asset (ASC 606-10-45-3)",
                             debit=ZERO,
                             credit=clear_unbilled,
-                            memo=f"Reverse Contract Asset for negative cumulative catch-up ({mk})",
+                            memo=f"Reverse 45-3 Contract Asset for negative cumulative catch-up ({mk})",
                         )
                     )
                 if to_deferred > ZERO:
@@ -799,13 +872,15 @@ def run_asc606_engine(
         passed=passed,
     )
 
-    flags = _collect_flags(contract, allocated, ov, amendment_treatment)
+    flags = _collect_flags(contract, allocated, ov, amendment_treatment, tfc_enforced=tfc_enforced)
 
     return Asc606Result(
         contract_id=contract.contract_id,
         customer_name=contract.customer_name,
         contract_title=contract.contract_title,
         proration_method=ov.proration_method,
+        tfc_enforced=tfc_enforced,
+        gaap_hold_reasons=gaap_hold_reasons,
         effective_transaction_price=total_effective_tx_price,
         gross_customer_billings=q2(gross_customer_billings),
         partner_passthrough_total=q2(partner_passthrough_total),

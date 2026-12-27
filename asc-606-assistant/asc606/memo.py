@@ -32,17 +32,37 @@ def generate_technical_memo(contract: ContractExtraction, result: Asc606Result) 
         f"- **Principal Hardware COGS (OEM Vendor Cost):** `${result.principal_cogs_total:,.2f}`",
         f"- **Net Effective Transaction Price (ASC 606 Revenue):** `${result.effective_transaction_price:,.2f}`",
         f"- **Audit Tie-Out Status:** `{'PASS' if result.tie_out.passed else 'FAIL'}` "
-        f"(Revenue Variance: `${result.tie_out.revenue_variance:,.2f}` | JE Variance: `${result.tie_out.je_variance:,.2f}`)",
+        f"(Revenue Variance: `${result.tie_out.revenue_variance:,.2f}` | JE Variance: `${result.tie_out.je_variance:,.2f}`)"
+        + (
+            f" · **GAAP HOLD ({len(result.gaap_hold_reasons)} open judgment(s)):** {'; '.join(result.gaap_hold_reasons)}"
+            if result.gaap_hold_reasons
+            else ""
+        ),
         "",
         "---",
         "",
         "## 5-Step ASC 606 Evaluation",
         "",
         "### Step 1: Identify the Contract with a Customer (ASC 606-10-25-1)",
-        f"Executed Order Form / MSA with **{contract.customer_name}** dated {contract.execution_date.isoformat()} establishes enforceable rights, commercial substance, and explicit payment terms ({contract.payment_terms}).",
+        (
+            (
+                f"Executed Order Form / MSA with **{contract.customer_name}** dated {contract.execution_date.isoformat()} "
+                f"includes a {contract.termination_notice_days or 30}-day termination-for-convenience clause with pro-rata refund "
+                "and no substantive penalty. Under **ASC 606-10-25-3 / 25-4**, enforceable rights do not span the stated multi-year ramp; "
+                "revenue is capped per enforceable billing tranche ($0.00 Contract Asset), and prepaid balances beyond the notice window "
+                "represent refundable customer deposits (ASC 606-10-45-2 / 32-10)."
+                if result.tfc_enforced
+                else f"**GAAP HOLD (ASC 606-10-25-3 / 25-4):** Executed Order Form / MSA with **{contract.customer_name}** dated "
+                f"{contract.execution_date.isoformat()} contains an unresolved {contract.termination_notice_days or 30}-day "
+                "termination-for-convenience clause with pro-rata refund. This pro-forma schedule is strictly illustrative "
+                "assuming Legal excises the TFC clause or adds a substantive penalty prior to posting."
+            )
+            if (contract.termination_for_convenience and contract.termination_refund_pro_rata)
+            else f"Executed Order Form / MSA with **{contract.customer_name}** dated {contract.execution_date.isoformat()} establishes enforceable rights, commercial substance, and explicit payment terms ({contract.payment_terms})."
+        ),
     ]
 
-    if contract.termination_for_convenience:
+    if contract.termination_for_convenience and not contract.termination_refund_pro_rata:
         lines.append(
             f"- **Enforceable Term Caution (ASC 606-10-25-3 / 25-4):** Termination-for-convenience clause detected "
             f"({contract.termination_notice_days or 'notice'} days"
@@ -126,7 +146,7 @@ def generate_technical_memo(contract: ContractExtraction, result: Asc606Result) 
             "### Step 5: Recognize Revenue & Balance Sheet Presentation (ASC 606-10-45)",
             f"- Over-time obligations are recognized ratably using **{'exact daily' if result.proration_method == 'exact_daily' else 'equal monthly'}** proration with exact penny residual absorbed in the final period.",
             "- Point-in-time hardware obligations recognize upon transfer of control (FOB Shipping Point / delivery date).",
-            "- Contract Assets (**1250 Unbilled A/R**) and Contract Liabilities (**2300 Deferred Revenue**) are presented **net at the contract level** per period.",
+            "- Contract Assets (**1260 Contract Asset · ASC 606-10-45-3**) and Contract Liabilities (**2300 Deferred Revenue**) are presented **net at the contract level** per period (distinct from unconditional **1250 Unbilled Receivables** under ASC 606-10-45-4).",
         ]
     )
 
@@ -156,6 +176,7 @@ def generate_technical_memo(contract: ContractExtraction, result: Asc606Result) 
                     f"  - Primary Fulfillment Responsibility: `{'Yes' if pa.primary_fulfillment_responsibility else 'No'}`",
                     f"  - Inventory Risk Before Transfer: `{'Yes' if pa.inventory_risk else 'No'}`",
                     f"  - Pricing Discretion: `{'Yes' if pa.pricing_discretion else 'No'}`",
+                    "  - *Method:* Indicators evaluated holistically under ASC 606-10-55-37 (control governs; no mechanical 2-of-3 count).",
                     f"  - **Conclusion Applied:** `{'Principal (Gross)' if (alloc and alloc.is_principal) else 'Agent (Net)'}`",
                 ]
             )

@@ -25,6 +25,7 @@ class ChargebeeInvoice(BaseModel):
     invoice_id: str
     customer_name: str
     invoice_date: date
+    due_date: date | None = None
     currency: str = "USD"
     invoice_amount: Decimal = Field(..., description="USD equivalent invoice amount")
     status: Literal["paid", "open", "refunded", "voided"] = "paid"
@@ -144,6 +145,7 @@ class ReconciliationResult(BaseModel):
     period_end: date
     fx_dust_tolerance: Decimal
     chargebee_total_billed: Decimal
+    normal_open_ar: Decimal = Decimal("0.00")
     stripe_and_wire_expected_cash: Decimal
     expected_in_transit_clearing: Decimal
     erp_pre_approval_cash: Decimal

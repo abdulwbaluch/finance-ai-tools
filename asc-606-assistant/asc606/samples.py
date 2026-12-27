@@ -107,7 +107,7 @@ Subscription Term: January 15, 2026 through January 14, 2027 (12 months, non-can
     ),
     "enterprise-ramp": ContractExtraction(
         contract_id="enterprise-ramp",
-        scenario_label="24-Mo Enterprise Ramp (Unbilled A/R + GAAP Flags)",
+        scenario_label="24-Mo Enterprise Ramp (Contract Asset + TFC Hold)",
         customer_name="Northstar BioLabs",
         contract_title="Enterprise MSA & Order #NS-2026-08 - 2-Year Ramped SaaS",
         execution_date=date(2025, 12, 20),
@@ -228,6 +228,7 @@ Customer: Meridian Retail Group | Subscription Term: March 1, 2026 – February 
                 delivery_date=date(2026, 3, 15),
                 principal_agent=PrincipalAgentAssessment(
                     applicable=True,
+                    default_is_principal=False,
                     gross_amount=Decimal("40000.00"),
                     partner_cost=Decimal("32000.00"),
                     primary_fulfillment_responsibility=False,

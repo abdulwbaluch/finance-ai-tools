@@ -15,9 +15,10 @@ class SourceCitation(BaseModel):
 
 
 class PrincipalAgentAssessment(BaseModel):
-    """ASC 606-10-55-36 through 55-40 control indicators for gross vs. net."""
+    """ASC 606-10-55-36 through 55-40 control assessment for gross vs. net."""
 
     applicable: bool = False
+    default_is_principal: bool | None = None
     gross_amount: Decimal = Decimal("0.00")
     partner_cost: Decimal = Decimal("0.00")
     primary_fulfillment_responsibility: bool = True
@@ -27,14 +28,13 @@ class PrincipalAgentAssessment(BaseModel):
     source_quote: str = ""
 
     @property
-    def indicator_score(self) -> int:
-        return int(self.primary_fulfillment_responsibility) + int(self.inventory_risk) + int(self.pricing_discretion)
-
-    @property
     def is_principal(self) -> bool:
         if not self.applicable:
             return True
-        return self.indicator_score >= 2
+        if self.default_is_principal is not None:
+            return self.default_is_principal
+        # Control-first fallback under ASC 606-10-55-37A (never a mechanical 2-of-3 count)
+        return self.primary_fulfillment_responsibility
 
     @property
     def net_commission(self) -> Decimal:
@@ -143,6 +143,7 @@ class ControllerOverrides(BaseModel):
     """Explicit human-in-the-loop Controller policy & judgment overrides (logged in audit trail)."""
 
     proration_method: Literal["exact_daily", "equal_monthly"] = "exact_daily"
+    enforce_tfc: bool = True
     pob_distinct_overrides: dict[str, bool] = Field(default_factory=dict)
     principal_override: dict[str, bool] = Field(default_factory=dict)
     principal_indicator_overrides: dict[str, dict[str, bool]] = Field(default_factory=dict)
@@ -213,6 +214,8 @@ class Asc606Result(BaseModel):
     customer_name: str
     contract_title: str
     proration_method: Literal["exact_daily", "equal_monthly"]
+    tfc_enforced: bool = False
+    gaap_hold_reasons: list[str] = Field(default_factory=list)
     effective_transaction_price: Decimal
     gross_customer_billings: Decimal
     partner_passthrough_total: Decimal

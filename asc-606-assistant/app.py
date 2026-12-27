@@ -211,8 +211,19 @@ pob_distinct_overrides: dict[str, bool] = {}
 principal_override: dict[str, bool] = {}
 principal_indicator_overrides: dict[str, dict[str, bool]] = {}
 amendment_override = None
+enforce_tfc = True
 
 with st.sidebar:
+    if contract.termination_for_convenience and contract.termination_refund_pro_rata:
+        st.subheader("Enforceable Term (ASC 606-10-25-3)")
+        tfc_choice = st.radio(
+            "30-Day TFC with Pro-Rata Refund",
+            ["Enforce 30-Day TFC (GAAP · $0 Asset)", "Pro Forma 24-Mo Ramp (GAAP Hold)"],
+            index=0,
+            key=f"tfc_{contract.contract_id}",
+        )
+        enforce_tfc = tfc_choice.startswith("Enforce")
+
     for pob in contract.performance_obligations:
         if pob.bundle_into_pob_id:
             st.subheader(f"Distinctness: {pob.name}")
@@ -224,9 +235,17 @@ with st.sidebar:
             pob_distinct_overrides[pob.id] = distinct_val
 
         if pob.principal_agent.applicable:
-            st.subheader(f"Principal vs. Agent Check: {pob.name}")
-            st.caption("Answer 3 operational questions (ASC 606-10-55-39) - the engine auto-concludes Gross vs. Net:")
+            st.subheader(f"Principal vs. Agent (ASC 606-10-55-37): {pob.name}")
             pa = pob.principal_agent
+            role_choice = st.radio(
+                "Controller Control Conclusion (55-37)",
+                ["Agent (Net Commission)", "Principal (Gross + COGS)"],
+                index=1 if pa.is_principal else 0,
+                horizontal=True,
+                key=f"pa_role_{contract.contract_id}_{pob.id}",
+            )
+            principal_override[pob.id] = role_choice.startswith("Principal")
+            st.caption("Qualitative evidence factors (ASC 606-10-55-39) - evaluated holistically, never by 2-of-3 vote:")
             p1 = (
                 st.radio(
                     "1. Who handles fulfillment?",
@@ -262,23 +281,6 @@ with st.sidebar:
                 "inventory_risk": p2,
                 "pricing_discretion": p3,
             }
-            score = int(p1) + int(p2) + int(p3)
-            suggested = score >= 2
-            st.info(
-                f"Concluded: **{'Principal (Gross + COGS)' if suggested else 'Agent (Net Commission)'}** "
-                f"({score}/3 in-house control checks)"
-            )
-            with st.expander("Optional Controller Override (ASC 606-10-55-37)", expanded=False):
-                override_choice = st.radio(
-                    "Judgment Override",
-                    ["Follow survey conclusion", "Force Agent (Net Commission)", "Force Principal (Gross + COGS)"],
-                    index=0,
-                    key=f"pa_role_{contract.contract_id}_{pob.id}",
-                )
-                if override_choice.startswith("Force Principal"):
-                    principal_override[pob.id] = True
-                elif override_choice.startswith("Force Agent"):
-                    principal_override[pob.id] = False
 
     if contract.amendment:
         st.subheader("Amendment Treatment (ASC 606-10-25)")
@@ -299,6 +301,7 @@ with st.sidebar:
 
 overrides = ControllerOverrides(
     proration_method=proration_method,
+    enforce_tfc=enforce_tfc,
     pob_distinct_overrides=pob_distinct_overrides,
     principal_override=principal_override,
     principal_indicator_overrides=principal_indicator_overrides,
@@ -362,7 +365,7 @@ with tab_waterfall:
         for a in result.allocated_obligations:
             rec[a.name] = float(row.recognized_by_pob.get(a.id, 0))
         rec["Total Recognized"] = float(row.total_recognized)
-        rec["Ending Unbilled A/R (Asset)"] = float(row.ending_contract_asset)
+        rec["Ending Contract Asset (1260)"] = float(row.ending_contract_asset)
         rec["Ending Deferred Rev (Liability)"] = float(row.ending_contract_liability)
         wf_rows.append(rec)
 
@@ -416,11 +419,11 @@ with tab_flags:
     if contract.termination_for_convenience and contract.termination_refund_pro_rata:
         notice = contract.termination_notice_days or 30
         st.warning(
-            f"**Enforceable Term Check (ASC 606-10-25-3 / 25-11):** Because this contract includes a "
+            f"**Enforceable Term Check (ASC 606-10-25-3 / 25-4):** Because this contract includes a "
             f"{notice}-day termination-for-convenience clause with pro-rata refund and no substantive penalty, "
-            f"the enforceable contract term under US GAAP would truncate to {notice} days and Unbilled A/R (1250) "
-            "would not be recorded. The 24-month waterfall illustrates Contract Asset mechanics assuming a "
-            "substantive termination penalty or binding commitment."
+            f"the enforceable contract term under US GAAP truncates and **1260 Contract Asset (ASC 606-10-45-3)** "
+            "cannot be recorded across unbilled ramp years. Use the sidebar toggle to compare GAAP TFC enforcement "
+            "($0.00 Contract Asset) against the Pro Forma 24-month ramp (GAAP Hold)."
         )
     if not result.flags:
         st.success("No exceptions flagged.")

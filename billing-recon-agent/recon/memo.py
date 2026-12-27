@@ -22,6 +22,7 @@ def generate_close_memo(dataset: CloseDataset, result: ReconciliationResult) -> 
         "## 1. Executive Summary",
         "",
         f"- **Chargebee Total Billed:** ${result.chargebee_total_billed:,.2f}",
+        f"- **Current Open Net-30 A/R (Not Yet Due):** ${result.normal_open_ar:,.2f}",
         f"- **Expected Settled Cash Inflows (Stripe Payouts + Wires):** ${result.stripe_and_wire_expected_cash:,.2f}",
         f"- **Verified Ending 1050 Stripe Clearing (Payouts in Transit):** ${result.expected_in_transit_clearing:,.2f}",
         f"- **ERP Cash Posted (Pre-Adj → Post-Adj):** ${result.erp_pre_approval_cash:,.2f} → ${result.erp_post_approval_cash:,.2f}",
