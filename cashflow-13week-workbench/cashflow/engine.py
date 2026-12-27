@@ -207,11 +207,6 @@ def run_cash_flow_model(
                     w.discretionary_vendor_ap_paid, 85, 100
                 )
 
-    # 1d. Monthly revolver interest paid in W8 & W12 (Operating CF per ASC 230-10-45-17(d))
-    monthly_revolver_interest = (
-        scale_half_up(draw, scenario.revolver_annual_rate_bps, 120_000) if draw > ZERO else ZERO
-    )
-
     opening_bs = _build_bs_snapshot(scenario.opening_bs)
     cur_cash = opening_bs.cash
     cur_restricted = opening_bs.restricted_cash
@@ -236,11 +231,27 @@ def run_cash_flow_model(
     total_sbc = ZERO
     total_bad_debt = ZERO
 
+    pre_w4_breach = opening_bs.cash < scenario.covenant_min_cash
+    pre_default_blocked = False
+    effective_draw = ZERO
+    monthly_revolver_interest = ZERO
+
     direct_weeks: list[DirectWeekRow] = []
 
     for w in stressed:
         open_cash = cur_cash
-        revolver_draw_week = draw if w.week == 4 else ZERO
+        if w.week == 4 and draw > ZERO:
+            if pre_w4_breach:
+                pre_default_blocked = True
+                effective_draw = ZERO
+                monthly_revolver_interest = ZERO
+            else:
+                effective_draw = draw
+                monthly_revolver_interest = scale_half_up(
+                    effective_draw, scenario.revolver_annual_rate_bps, 120_000
+                )
+
+        revolver_draw_week = effective_draw if w.week == 4 else ZERO
         inc_interest = monthly_revolver_interest if w.week in (8, 12) else ZERO
         cash_interest_week = w.interest_cash_paid + inc_interest
 
@@ -259,6 +270,8 @@ def run_cash_flow_model(
         net_change = op_cf + inv_cf + fin_cf
         end_cash = open_cash + net_change
         headroom = end_cash - scenario.covenant_min_cash
+        if w.week <= 3 and end_cash < scenario.covenant_min_cash:
+            pre_w4_breach = True
 
         direct_weeks.append(
             DirectWeekRow(
@@ -477,11 +490,9 @@ def run_cash_flow_model(
     )
     total_runway_w0 = None if runway_weeks is None else 13 + runway_weeks
 
-    pre_default_blocked = draw > ZERO and (
-        opening_bs.cash < scenario.covenant_min_cash or any(w <= 3 for w in breach_weeks)
-    )
     asc470_alert = len(breach_weeks) > 0 and ending_bs.debt > ZERO
-    asc205_alert = asc470_alert or (total_runway_w0 is not None and total_runway_w0 < 52)
+    # ASC 205-40-50-1 evaluates >= 12 months forward from issuance (post-W13 runway < 52 wks)
+    asc205_alert = asc470_alert or (runway_weeks is not None and runway_weeks < 52)
 
     return CashFlowResult(
         scenario_id=scenario.id,

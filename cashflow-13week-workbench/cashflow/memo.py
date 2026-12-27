@@ -38,15 +38,20 @@ def generate_liquidity_memo(scenario: CashFlowScenario, result: CashFlowResult) 
     alerts: list[str] = []
     if kpis.asc470_current_reclass_alert:
         alerts.append(
-            f"- **ASC 470-10-45-11 Debt Classification Alert:** Unwaived covenant breach makes the entire {_fmt(result.ending_bs.debt)} debt facility callable and requires Current Liability reclassification absent a written lender waiver covering >12 months from the balance sheet date."
+            f"- **ASC 470-10-45-11 Debt Classification Alert:** An unwaived continuous-covenant breach existing at the balance sheet date makes the entire {_fmt(result.ending_bs.debt)} debt facility callable and requires Current Liability reclassification absent a written lender waiver covering >12 months from the balance sheet date."
         )
     if kpis.asc205_going_concern_alert:
         alerts.append(
-            "- **ASC 205-40 Going Concern Evaluation Triggered:** Covenant breach and/or <12 months total runway from W0 requires formal evaluation of substantial doubt over the 12 months post-issuance (crediting only probable, committed plans)."
+            "- **ASC 205-40 Going Concern Evaluation Triggered:** Covenant breach and/or <12 months projected runway beyond W13 requires formal evaluation of substantial doubt over the 12 months post-issuance (crediting only probable, committed plans)."
         )
     if kpis.pre_default_draw_blocked:
+        pre_w4_label = format_breach_runs([w for w in kpis.covenant_breach_weeks if w <= 3]) or "W0"
         alerts.append(
-            "- **Event of Default Draw Restriction:** Cash breaches covenant prior to W4; lender waiver and No-Default certification required before revolver funding."
+            f"- **Event of Default Draw Restriction ({pre_w4_label}):** Requested W4 revolver draw ({_fmt(lv.revolver_draw)}) is held at $0.00 funded; lender waiver and No-Default certification required before revolver funding."
+        )
+    if kpis.min_cash < Decimal("0.00"):
+        alerts.append(
+            f"- **Unfunded Liquidity Deficit / Bank Overdraft (ASC 210-10):** Projected unrestricted bank cash falls below $0 (trough {_fmt(kpis.min_cash)} in W{kpis.min_cash_week}); operating overdrafts are presented as Current Liabilities under ASC 210-10 and cannot be offset against Restricted Cash."
         )
 
     lines = [
@@ -74,8 +79,9 @@ def generate_liquidity_memo(scenario: CashFlowScenario, result: CashFlowResult) 
             f"- Operating CF: Direct {_fmt(result.totals.operating_cash_flow)} vs. Indirect {_fmt(ind.operating_cash_flow)} (Diff: {_fmt(tie.operating_diff)})",
             f"- Investing CF (Gross CapEx): Direct {_fmt(result.totals.investing_cash_flow)} vs. Indirect {_fmt(ind.investing_cash_flow)} (Diff: {_fmt(tie.investing_diff)})",
             f"- Financing CF (Gross Proceeds {_fmt(ind.revolver_draw)} / Principal {_fmt(-ind.debt_principal_repaid)}): Direct {_fmt(result.totals.financing_cash_flow)} vs. Indirect {_fmt(ind.financing_cash_flow)} (Diff: {_fmt(tie.financing_diff)})",
-            f"- Ending Unrestricted Cash: Direct {_fmt(result.totals.ending_cash)} vs. Indirect {_fmt(ind.ending_cash)} (Diff: {_fmt(tie.ending_cash_diff)})",
-            f"- Ending Cash & Restricted Cash (ASC 230-10-45-4): {_fmt(ind.ending_cash_and_restricted)}",
+            f"- Opening Cash & Restricted Cash (W0): {_fmt(ind.opening_cash_and_restricted)}",
+            f"- Ending Cash & Restricted Cash (W13 · ASC 230-10-45-4): {_fmt(ind.ending_cash_and_restricted)} (Diff: {_fmt(tie.ending_cash_diff)})",
+            f"- Composition (ASC 230-10-50-8): 1000 Unrestricted Cash {_fmt(ind.ending_cash)} + 1010 Restricted Cash {_fmt(ind.restricted_cash)}",
             "",
             "## Supplemental Disclosures (ASC 230-10-50-2 & 50-3)",
             f"- Cash Paid for Interest (Operating per ASC 230-10-45-17(d)): {_fmt(ind.cash_paid_interest)} (W4/W8/W12 quarterly cash-settled coupon; $0 W13 stub accrual modeled)",

@@ -55,8 +55,16 @@ def test_series_b_timing_nets_to_zero_and_permanent_accuracy_is_realistic():
     res = run_cash_flow_model(get_scenario("series-b-saas"))
     assert res.variance.timing_variance == ZERO
     # 1 - ($38K + $24K + $3K) / $1,030K W1-W2 gross forecast cash volume = 93.7%
-    assert 93.0 <= res.variance.permanent_accuracy_pct <= 99.0
-    assert res.variance.total_w1_w2_gross_accuracy_pct == res.variance.permanent_accuracy_pct
+    assert res.variance.permanent_accuracy_pct == 93.7
+    assert res.variance.total_w1_w2_gross_accuracy_pct == 93.7
+
+    vc = run_cash_flow_model(get_scenario("covenant-stress"))
+    assert vc.variance.permanent_accuracy_pct == 98.3
+    assert vc.variance.total_w1_w2_gross_accuracy_pct == 88.7
+
+    hh = run_cash_flow_model(get_scenario("hybrid-hardware"))
+    assert hh.variance.permanent_accuracy_pct == 99.2
+    assert hh.variance.total_w1_w2_gross_accuracy_pct == 96.0
 
 
 @pytest.mark.parametrize("scenario_id", ["series-b-saas", "covenant-stress", "hybrid-hardware"])
@@ -172,4 +180,65 @@ def test_memo_includes_asc470_asc205_and_50_2_disclosures():
     assert "ASC 470-10-45-11" in memo
     assert "ASC 205-40" in memo
     assert "ASC 230-10-50-2" in memo
+    assert "ASC 230-10-50-8" in memo
     assert "ASC 606-10-45-4" in memo
+
+
+def test_pre_default_draw_is_blocked_on_w0_and_w1_to_w3_breach():
+    # Case A: W0-only breach (recovers W1) — must block W4 draw and avoid empty "()"
+    base_sb = get_scenario("series-b-saas")
+    delta_a = Decimal("1450000.00") - base_sb.opening_bs.cash
+    sc_w0 = base_sb.model_copy(
+        update={
+            "opening_bs": base_sb.opening_bs.model_copy(
+                update={"cash": Decimal("1450000.00"), "apic": base_sb.opening_bs.apic + delta_a}
+            )
+        }
+    )
+    res_w0 = run_cash_flow_model(sc_w0, StressLevers(revolver_draw=Decimal("500000.00")))
+    assert res_w0.kpis.pre_default_draw_blocked is True
+    assert res_w0.totals.revolver_draw == ZERO
+    assert res_w0.indirect.revolver_draw == ZERO
+    assert res_w0.tie_out.passed is True
+    memo_w0 = generate_liquidity_memo(sc_w0, res_w0)
+    assert "(W0)" in memo_w0
+    assert "()" not in memo_w0
+
+    # Case B: W1-W3 breach — must hold W4 revolver draw at $0 funded
+    base_vc = get_scenario("covenant-stress")
+    delta_b = Decimal("1400000.00") - base_vc.opening_bs.cash
+    sc_w13 = base_vc.model_copy(
+        update={
+            "opening_bs": base_vc.opening_bs.model_copy(
+                update={"cash": Decimal("1400000.00"), "apic": base_vc.opening_bs.apic + delta_b}
+            )
+        }
+    )
+    res_w13 = run_cash_flow_model(sc_w13, StressLevers(revolver_draw=Decimal("1000000.00")))
+    assert res_w13.kpis.pre_default_draw_blocked is True
+    assert res_w13.totals.revolver_draw == ZERO
+    assert res_w13.indirect.revolver_draw == ZERO
+    assert res_w13.tie_out.passed is True
+
+
+def test_asc205_evaluates_52_week_forward_horizon_beyond_w13():
+    # Meridian Diagnostics base has 31w beyond W13 (< 52w) -> triggers ASC 205-40
+    res = run_cash_flow_model(get_scenario("hybrid-hardware"))
+    assert res.kpis.implied_runway_weeks is not None
+    assert res.kpis.implied_runway_weeks < 52
+    assert res.kpis.asc205_going_concern_alert is True
+
+    # Raising opening cash so post-W13 runway >= 52 weeks clears ASC 205-40
+    base_hh = get_scenario("hybrid-hardware")
+    extra = Decimal("3000000.00")
+    sc_rich = base_hh.model_copy(
+        update={
+            "opening_bs": base_hh.opening_bs.model_copy(
+                update={"cash": base_hh.opening_bs.cash + extra, "apic": base_hh.opening_bs.apic + extra}
+            )
+        }
+    )
+    res_rich = run_cash_flow_model(sc_rich)
+    assert res_rich.kpis.implied_runway_weeks is not None
+    assert res_rich.kpis.implied_runway_weeks >= 52
+    assert res_rich.kpis.asc205_going_concern_alert is False
