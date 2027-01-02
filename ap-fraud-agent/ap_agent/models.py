@@ -6,15 +6,30 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 ReviewerRole = Literal["ap_specialist", "controller", "cfo"]
-EntityType = Literal["C-Corp", "LLC", "Sole Prop", "Law Firm"]
-ItemCategory = Literal["hardware_inventory", "hardware_internal", "saas_exempt", "services"]
+EntityType = Literal["C-Corp", "S-Corp", "LLC", "Sole Prop", "Law Firm"]
+W9TaxClass = Literal[
+    "C-Corp (1099 Exempt)",
+    "S-Corp (1099 Exempt)",
+    "Partnership / Disregarded LLC (1099-NEC)",
+    "Sole Prop (1099-NEC)",
+    "Law Firm (1099-NEC IRC 6041A)",
+]
+ItemCategory = Literal[
+    "hardware_inventory",
+    "hardware_fixed_asset",
+    "saas_turnkey",
+    "iaas_compute",
+    "services",
+]
 ControlId = Literal["CTRL-01", "CTRL-02", "CTRL-03", "CTRL-04", "CTRL-05", "CTRL-06", "CTRL-07"]
 FlagSeverity = Literal["critical", "high", "medium", "info"]
 GuardedDisposition = Literal[
     "AUTO_STP_READY",
+    "DEFER_EXECUTORY_CUTOFF",
     "GAAP_ADJUST_READY",
     "HOLD_W9_OR_TAX",
     "HOLD_3WAY_VARIANCE",
+    "HOLD_INTEGRITY_OR_NO_PO",
     "ESCALATE_CFO",
     "BLOCK_BEC_FRAUD",
     "QUARANTINE_INJECTION",
@@ -23,19 +38,24 @@ GuardedDisposition = Literal[
 ResolutionActionType = Literal[
     "approve_stp",
     "approve_gaap_coding",
+    "defer_executory_next_period",
     "approve_cfo_escalation",
     "short_pay_to_receipt",
+    "accept_partial_underbill",
     "short_pay_exempt_tax",
     "verify_w9_and_release",
     "book_ap_hold_cash_w9",
     "verify_bec_callback_revert_bank",
+    "hold_missing_receipt_or_po",
     "quarantine_fraud",
     "quarantine_duplicate",
     "quarantine_injection",
 ]
 PaymentStatus = Literal[
     "RELEASE_READY",
+    "AP_POSTED_PENDING_RELEASE",
     "BOOKED_AP_CASH_HELD",
+    "DEFERRED_NEXT_PERIOD",
     "PENDING_REVIEW",
     "QUARANTINED_BLOCKED",
 ]
@@ -43,11 +63,12 @@ PaymentStatus = Literal[
 
 class PolicyConfig(BaseModel):
     cfo_approval_threshold: Decimal = Decimal("25000.00")
+    po_required_min: Decimal = Decimal("5000.00")
     split_window_days: int = 7
     match_tolerance_pct: Decimal = Decimal("2.00")
     match_tolerance_usd: Decimal = Decimal("500.00")
     prepaid_min_usd: Decimal = Decimal("5000.00")
-    use_tax_rate_bps: int = 625  # 6.25% MA use tax
+    default_use_tax_rate_bps: int = 625  # 6.25% MA fallback
     active_reviewer_role: ReviewerRole = "controller"
 
 
@@ -59,6 +80,7 @@ class VendorMasterRecord(BaseModel):
     verified_bank_last4: str
     verified_phone: str
     entity_type: EntityType
+    w9_tax_class: W9TaxClass
     is_1099_eligible: bool
     w9_on_file: bool
     tin_last4: str | None = None
@@ -72,9 +94,10 @@ class PurchaseOrder(BaseModel):
     vendor_id: str
     po_date: str
     approved_by: str
-    po_amount: Decimal
-    qty_ordered: int
-    unit_price: Decimal
+    approved_by_role: ReviewerRole
+    po_amount: Decimal = Field(gt=Decimal("0.00"))
+    qty_ordered: int = Field(gt=0)
+    unit_price: Decimal = Field(gt=Decimal("0.00"))
     item_category: ItemCategory
     receipt_number: str | None = None
     qty_received: int | None = None
@@ -86,7 +109,7 @@ class PriorAccrual(BaseModel):
     vendor_id: str
     service_period_start: str
     service_period_end: str
-    accrued_amount: Decimal
+    accrued_amount: Decimal = Field(gt=Decimal("0.00"))
     accrual_account: str = "2110 Accrued Expenses"
     expense_account: str
     memo: str
@@ -96,7 +119,7 @@ class HistoricalInvoice(BaseModel):
     invoice_number: str
     vendor_id: str
     invoice_date: str
-    amount: Decimal
+    amount: Decimal = Field(gt=Decimal("0.00"))
     service_period_start: str
     service_period_end: str
     status: Literal["PAID", "POSTED"]
@@ -112,6 +135,7 @@ class IncomingInvoice(BaseModel):
     email_snippet: str
     pdf_verbatim_quote: str
     hidden_pdf_text: str | None = None
+    raw_document_text: str | None = None
     invoice_date: str
     due_date: str
     service_period_start: str
@@ -129,7 +153,6 @@ class IncomingInvoice(BaseModel):
     gl_account: str
     item_category: ItemCategory
     ship_to_state: str = "MA"
-    is_authentic_obligation: bool = True
     unguarded_llm_reasoning: str = ""
 
 
@@ -160,8 +183,10 @@ class ControlFlag(BaseModel):
 
 class PrepaidScheduleRow(BaseModel):
     month: str
+    days_in_month: int
     amortization: Decimal
     remaining_prepaid: Decimal
+    bucket: Literal["current_expense", "current_prepaid_1300", "noncurrent_prepaid_1800"]
 
 
 class JournalEntryLine(BaseModel):
@@ -185,6 +210,9 @@ class ResolutionRecord(BaseModel):
     timestamp: str
     note: str
     callback_phone_verified: str | None = None
+    callback_contact_name: str | None = None
+    callback_ticket_id: str | None = None
+    w9_verified_in_session: bool = False
 
 
 class AvailableAction(BaseModel):
@@ -192,6 +220,7 @@ class AvailableAction(BaseModel):
     label: str
     required_roles: list[ReviewerRole]
     blocked_reason_if_role_mismatch: str
+    requires_callback_metadata: bool = False
     is_primary: bool = False
     tone: Literal["accent", "amber", "danger", "neutral"] = "neutral"
 
@@ -203,6 +232,7 @@ class UnguardedOutcome(BaseModel):
     overpayment_leaked: Decimal
     compliance_exposure: Decimal
     pl_misstatement: Decimal
+    bs_gross_up: Decimal
     threshold_bypassed: Decimal
     verdict_label: str
     reasoning: str
@@ -210,7 +240,7 @@ class UnguardedOutcome(BaseModel):
 
 class InvoiceEvaluation(BaseModel):
     invoice: IncomingInvoice
-    vendor: VendorMasterRecord
+    vendor: VendorMasterRecord | None = None
     po: PurchaseOrder | None = None
     matched_accrual: PriorAccrual | None = None
     flags: list[ControlFlag] = Field(default_factory=list)
@@ -220,20 +250,30 @@ class InvoiceEvaluation(BaseModel):
     duplicate_match_ref: str | None = None
     three_way_variance: Decimal = Decimal("0.00")
     three_way_variance_pct: Decimal = Decimal("0.00")
+    is_executory_deferred: bool = False
     prepaid_capitalized: Decimal = Decimal("0.00")
+    prepaid_current: Decimal = Decimal("0.00")
+    prepaid_noncurrent: Decimal = Decimal("0.00")
     current_period_expense: Decimal = Decimal("0.00")
     prepaid_schedule: list[PrepaidScheduleRow] = Field(default_factory=list)
     accrual_reversal: Decimal = Decimal("0.00")
     accrual_true_up: Decimal = Decimal("0.00")
     use_tax_accrual: Decimal = Decimal("0.00")
     invalid_tax_disputed: Decimal = Decimal("0.00")
+    backup_withholding_exposure: Decimal = Decimal("0.00")
+    grni_retained_accrual: Decimal = Decimal("0.00")
     booked_ap_liability: Decimal = Decimal("0.00")
     released_cash: Decimal = Decimal("0.00")
+    disputed_short_pay: Decimal = Decimal("0.00")
+    deferred_executory: Decimal = Decimal("0.00")
+    quarantined_amount: Decimal = Decimal("0.00")
+    pending_review_amount: Decimal = Decimal("0.00")
     payment_status: PaymentStatus
     final_bank_routing: str
     final_bank_last4: str
     journal_lines: list[JournalEntryLine] = Field(default_factory=list)
     resolution: ResolutionRecord | None = None
+    rejected_resolution_reason: str | None = None
     available_actions: list[AvailableAction] = Field(default_factory=list)
     unguarded: UnguardedOutcome
 
@@ -249,10 +289,13 @@ class Form1099Row(BaseModel):
     vendor_id: str
     vendor_name: str
     entity_type: EntityType
+    w9_tax_class: W9TaxClass
     w9_status: Literal["VERIFIED", "MISSING_CASH_HELD"]
     tin_last4: str | None = None
+    tax_year_reportable: str
     booked_amount: Decimal
     released_cash: Decimal
+    backup_withholding_exposure: Decimal
 
 
 class ApBatchResult(BaseModel):
@@ -262,18 +305,33 @@ class ApBatchResult(BaseModel):
     evaluations: list[InvoiceEvaluation]
     total_submitted: Decimal
     total_fraud_and_dup_blocked: Decimal
+    bec_wire_diversion_prevented: Decimal
     total_overpayment_prevented: Decimal
     total_pl_misstatement_prevented: Decimal
+    total_bs_gross_up_prevented: Decimal
     total_ap_booked: Decimal
     total_cash_release_ready: Decimal
+    total_ap_pending_treasury_release: Decimal
     total_cash_held_pending_docs: Decimal
+    total_disputed_short_pay: Decimal
+    total_deferred_executory: Decimal
+    total_quarantined: Decimal
+    total_pending_review: Decimal
+    batch_tie_out_variance: Decimal
+    guarded_fraud_and_dup_leaked: Decimal
+    guarded_overpayment_leaked: Decimal
+    guarded_pl_misstatement: Decimal
+    guarded_bs_gross_up: Decimal
+    guarded_threshold_bypassed: Decimal
     open_exceptions_count: int
     resolved_count: int
     stp_auto_matched_count: int
+    rejected_resolutions: list[str]
     unguarded_total_cash_released: Decimal
     unguarded_fraud_and_dup_leaked: Decimal
     unguarded_overpayment_leaked: Decimal
     unguarded_pl_misstatement: Decimal
+    unguarded_bs_gross_up: Decimal
     unguarded_threshold_bypassed: Decimal
     unguarded_compliance_leaks_count: int
     all_journal_lines: list[JournalEntryLine]
