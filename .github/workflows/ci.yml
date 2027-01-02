@@ -30,6 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         project:
+          - ap-fraud-agent
           - asc-606-assistant
           - billing-recon-agent
           - cashflow-13week-workbench
