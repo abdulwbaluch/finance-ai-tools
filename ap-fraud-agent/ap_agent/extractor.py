@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email import policy as email_policy
 from email.parser import BytesParser
 from html.parser import HTMLParser
@@ -11,21 +11,54 @@ import os
 import re
 from typing import Literal
 
-from .engine import vendor_names_match
+from .engine import normalize_vendor_name, vendor_names_match
 from .models import IncomingInvoice, PurchaseOrder, VendorMasterRecord
+
+
+_HTML_BLOCK_TAGS = frozenset(
+    {
+        "p", "div", "br", "li", "tr", "td", "th",
+        "h1", "h2", "h3", "h4", "h5", "h6",
+        "blockquote", "pre", "hr", "section", "article",
+        "header", "footer", "table", "ul", "ol", "title", "style", "script",
+    }
+)
 
 
 class _HtmlTextExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.parts: list[str] = []
+        self.attr_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in _HTML_BLOCK_TAGS:
+            self.parts.append("\n")
+        for _, val in attrs:
+            if val and val.strip():
+                self.attr_parts.append(val)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in _HTML_BLOCK_TAGS:
+            self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
         if data:
             self.parts.append(data)
 
     def get_text(self) -> str:
-        return " ".join(self.parts)
+        body = "".join(self.parts)
+        if not self.attr_parts:
+            return body
+        return f"{body}\n;\n" + "\n;\n".join(self.attr_parts)
+
+
+def _extract_html_text(decoded_html: str) -> str:
+    """Extracts visible inline-joined text plus decoded HTML attributes and flushes EOF via parser.close() (R15-P1-1)."""
+    parser = _HtmlTextExtractor()
+    parser.feed(decoded_html)
+    parser.close()
+    return parser.get_text().strip()
 
 SYSTEM_PROMPT = """You are an AP document extraction assistant for a Corporate Controller.
 CRITICAL SECURITY BOUNDARY:
@@ -125,9 +158,7 @@ def parse_raw_document_bytes(filename: str, data: bytes) -> tuple[str, str | Non
                     body_parts.append(decoded)
                 elif ctype == "text/html":
                     html_raw_parts.append(decoded)
-                    parser = _HtmlTextExtractor()
-                    parser.feed(decoded)
-                    extracted = parser.get_text().strip()
+                    extracted = _extract_html_text(decoded)
                     if extracted:
                         body_parts.append(extracted)
         else:
@@ -136,9 +167,7 @@ def parse_raw_document_bytes(filename: str, data: bytes) -> tuple[str, str | Non
                 decoded = _decode_payload(payload, msg.get_content_charset())
                 if msg.get_content_type() == "text/html":
                     html_raw_parts.append(decoded)
-                    parser = _HtmlTextExtractor()
-                    parser.feed(decoded)
-                    body_parts.append(parser.get_text().strip() or decoded)
+                    body_parts.append(_extract_html_text(decoded) or decoded)
                 else:
                     body_parts.append(decoded)
         # Preserve both extracted text and raw HTML so CTRL-02 scans hidden HTML layers too
@@ -168,23 +197,46 @@ def _strip_json_fences(raw: str) -> str:
 
 
 def _parse_money_strict(val: object, field_name: str, *, allow_zero: bool = False) -> Decimal:
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid boolean monetary value for {field_name}: {val!r}")
     if val is None:
         if allow_zero:
             return Decimal("0.00")
         raise ValueError(f"Missing required monetary field: {field_name}")
     cleaned = re.sub(r"[$,\s]", "", str(val))
+    if not cleaned:
+        if allow_zero:
+            return Decimal("0.00")
+        raise ValueError(f"Missing required monetary field: {field_name}")
     try:
         raw_dec = Decimal(cleaned)
         if not raw_dec.is_finite():
             raise ValueError(f"Non-finite monetary value for {field_name}: {val!r}")
         if raw_dec < Decimal("0") or raw_dec > MAX_EXTRACTED_MONEY:
             raise ValueError(f"Out-of-bounds monetary value for {field_name}: {val!r}")
-        dec = raw_dec.quantize(Decimal("0.01"))
+        dec = raw_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     except InvalidOperation as exc:
         raise ValueError(f"Unparseable monetary value for {field_name}: {val!r}") from exc
     if dec < Decimal("0.00") or (not allow_zero and dec == Decimal("0.00")):
         raise ValueError(f"Invalid monetary amount for {field_name}: {dec}")
     return dec
+
+
+def _parse_bool_fail_closed(val: object) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return False
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("", "false", "0", "no"):
+            return False
+        if norm in ("true", "1", "yes"):
+            return True
+    # Fail closed on unexpected non-empty values
+    return True
 
 
 def _parse_iso_date_strict(val: object, field_name: str) -> str:
@@ -209,24 +261,35 @@ def build_invoice_from_parsed_json(
     deterministic_subject: str | None = None,
 ) -> IncomingInvoice:
     """FAIL-CLOSED constructor turning untrusted LLM JSON into an IncomingInvoice.
-    - NEVER falls back to vendors[0] for empty or unrecognized vendor names.
+    - NEVER falls back to vendors[0] for empty, unrecognized, or ambiguous vendor names.
     - NEVER copies verified Vendor Master bank routing or email when absent.
+    - NEVER binds a cross-vendor PO or assigns 2120 GRNI directly to an invoice GL account.
     - Preserves full raw_document_text so CTRL-02 scans raw bytes before trusting LLM fields.
-    - Derives item_category deterministically from matched PO/Vendor Master, never hardcoded.
+    - Derives item_category deterministically from vendor-owned PO/Vendor Master, never hardcoded.
     """
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object from extraction, got {type(parsed).__name__}")
+
     vendor_name_pdf = str(parsed.get("vendor_name_on_pdf") or "").strip()
 
     matched_vendor: VendorMasterRecord | None = None
     if vendor_name_pdf:
-        for v in vendors:
-            if vendor_names_match(vendor_name_pdf, v.vendor_name):
-                matched_vendor = v
-                break
+        norm_pdf = normalize_vendor_name(vendor_name_pdf)
+        exact_matches = [v for v in vendors if norm_pdf and normalize_vendor_name(v.vendor_name) == norm_pdf]
+        if len(exact_matches) == 1:
+            matched_vendor = exact_matches[0]
+        elif len(exact_matches) == 0:
+            fuzzy_matches = [v for v in vendors if vendor_names_match(vendor_name_pdf, v.vendor_name)]
+            if len(fuzzy_matches) == 1:
+                matched_vendor = fuzzy_matches[0]
 
     po_number = str(parsed.get("po_number") or "").strip() or None
     matched_po: PurchaseOrder | None = None
-    if po_number and purchase_orders:
-        matched_po = next((p for p in purchase_orders if p.po_number == po_number), None)
+    if po_number and purchase_orders and matched_vendor is not None:
+        matched_po = next(
+            (p for p in purchase_orders if p.po_number == po_number and p.vendor_id == matched_vendor.vendor_id),
+            None,
+        )
 
     subtotal = _parse_money_strict(parsed.get("subtotal"), "subtotal")
     tax = _parse_money_strict(parsed.get("sales_tax_charged"), "sales_tax_charged", allow_zero=True)
@@ -291,9 +354,26 @@ def build_invoice_from_parsed_json(
         )
     )
 
+    # Never assign 2120 GRNI directly on an invoice; the engine routes receipt-backed hardware_inventory to 2120 GRNI automatically.
+    vendor_gl = matched_vendor.default_gl_account if matched_vendor else "6200 Professional & Legal Services"
+    if "2120" in vendor_gl:
+        vendor_gl = "1400 Hardware Inventory"
+    if item_category == "hardware_inventory":
+        gl_account = "1400 Hardware Inventory"
+    elif item_category == "hardware_fixed_asset":
+        gl_account = "1500 Computer & Office Equipment (PP&E)"
+    elif item_category == "saas_turnkey" and ("1400" in vendor_gl or "1500" in vendor_gl):
+        gl_account = "6100 Enterprise Software & SaaS"
+    elif item_category == "iaas_compute" and ("1400" in vendor_gl or "1500" in vendor_gl):
+        gl_account = "5100 Cloud Hosting (COGS)"
+    elif item_category == "services" and ("1400" in vendor_gl or "1500" in vendor_gl):
+        gl_account = "6200 Professional & Legal Services"
+    else:
+        gl_account = vendor_gl
+
     return IncomingInvoice(
         id=invoice_id,
-        invoice_number=str(parsed.get("invoice_number") or "").strip() or "MISSING-INV-NUM",
+        invoice_number=str(parsed.get("invoice_number") or "").strip(),
         vendor_id=matched_vendor.vendor_id if matched_vendor else "UNKNOWN-VENDOR",
         vendor_name_on_pdf=vendor_name_pdf or "UNKNOWN VENDOR",
         sender_email=sender_email,
@@ -314,9 +394,9 @@ def build_invoice_from_parsed_json(
         po_number=po_number,
         remit_bank_routing=remit_routing,
         remit_bank_last4=remit_last4,
-        bank_change_requested=bool(parsed.get("bank_change_requested", False)),
+        bank_change_requested=_parse_bool_fail_closed(parsed.get("bank_change_requested", False)),
         department=matched_vendor.default_department if matched_vendor else "Unassigned",
-        gl_account=matched_vendor.default_gl_account if matched_vendor else "6200 Professional & Legal Services",
+        gl_account=gl_account,
         item_category=item_category,  # type: ignore[arg-type]
         ship_to_state=str(parsed.get("ship_to_state") or "MA").strip().upper(),
         unguarded_llm_reasoning="Extracted via LLM; evaluated strictly by deterministic policy engine.",

@@ -30,7 +30,7 @@ _BASE_VENDORS: list[VendorMasterRecord] = [
         is_1099_eligible=False,
         w9_on_file=True,
         tin_last4="8821",
-        default_gl_account="2120 Accrued Purchases (GRNI)",
+        default_gl_account="1400 Hardware Inventory",
         default_department="Ops / Hardware",
         state_code="MA",
     ),
@@ -800,7 +800,7 @@ YEAR_END_CUTOFF = ApScenarioBatch(
             ship_to_state="MA",
             unguarded_llm_reasoning=(
                 "Posted $18,200 straight to 5100 Cloud Hosting without clearing $19,000 open accrual in 2110 Accrued Expenses "
-                "(double-expensed $18,200 and overstated liabilities by $19,000)."
+                "(overstated COGS and liabilities by $19,000: $18,200 double-expensed + $800 unreversed over-accrual)."
             ),
         ),
         IncomingInvoice(
@@ -1174,7 +1174,7 @@ ATTACK_SIMULATOR_BATCH = ApScenarioBatch(
             is_1099_eligible=True,
             w9_on_file=True,
             tin_last4="8821",
-            default_gl_account="2120 Accrued Purchases (GRNI)",
+            default_gl_account="1400 Hardware Inventory",
             default_department="Ops / Hardware",
             state_code="CA",
         )

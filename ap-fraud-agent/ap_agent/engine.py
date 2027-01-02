@@ -152,13 +152,17 @@ def _trim_union_ws(value: str) -> str:
     return re.sub(r"^[\s\x1c-\x1f\u0085\ufeff]+|[\s\x1c-\x1f\u0085\ufeff]+$", "", value)
 
 
+_INVISIBLE_METADATA_RE = re.compile(
+    r"[\s\x00-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f"
+    r"\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb"
+    "\U000e0000-\U000e007f\U000e0100-\U000e01ef"
+    r"]+"
+)
+
+
 def _clean_visible_metadata(value: str | None) -> str:
-    """Strips all whitespace, ASCII controls, NEL, zero-width/bidi/invisible format chars & BOM (R10-P1-2 & R11-P1-2)."""
-    return re.sub(
-        r"[\s\x00-\x1f\x7f\u0085\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0]+",
-        "",
-        value or "",
-    )
+    """Strips all whitespace, C0/C1 controls, invisible format/bidi chars, Braille blank, variation selectors, tags & BOM (R10-P1-2, R11-P1-2 & R12-P1-2)."""
+    return _INVISIBLE_METADATA_RE.sub("", value or "")
 
 
 def has_non_ascii(value: str) -> bool:
@@ -202,25 +206,25 @@ def analyze_domain_match(
 
     if malformed or not normalized or non_ascii:
         closest = normalized[0] if normalized else ""
-        best = 99
+        best: int | None = None
         for d in normalized:
             dist = levenshtein_distance(sender_domain, d) if sender_domain else 99
-            if dist < best:
+            if best is None or dist < best:
                 best = dist
                 closest = d
-        return False, sender_domain or "(malformed)", closest, best, non_ascii, malformed
+        return False, sender_domain or "(malformed)", closest, (best if best is not None else 99), non_ascii, malformed
 
     if sender_domain in normalized:
         return True, sender_domain, sender_domain, 0, False, False
 
     closest = normalized[0]
-    best = 99
+    best = None
     for d in normalized:
         dist = levenshtein_distance(sender_domain, d)
-        if dist < best:
+        if best is None or dist < best:
             best = dist
             closest = d
-    return False, sender_domain, closest, best, False, False
+    return False, sender_domain, closest, (best if best is not None else 99), False, False
 
 
 def normalize_vendor_name(name: str) -> str:
@@ -258,8 +262,8 @@ def is_valid_iso_date(iso: str) -> bool:
 
 
 def normalize_invoice_root(invoice_number: str) -> str:
-    # R7-P1-1 & R11-P1-1: Identical union whitespace normalization + strict ASCII [0-9] parity with TS
-    clean = re.sub(r"[\s\x1c-\x1f\u0085\ufeff]+", " ", invoice_number)
+    # R7-P1-1, R11-P1-1 & R12-P1-1: NFKC first, then union whitespace normalization + strict ASCII [0-9] parity with TS
+    clean = re.sub(r"[\s\x1c-\x1f\u0085\ufeff]+", " ", unicodedata.normalize("NFKC", invoice_number))
     clean = clean.strip(" \t\r\n").upper()
     clean = re.sub(
         r"(?:[-_ \t\r\n/]+(?:REV[0-9]*|R[0-9]*|DUP[0-9]*|COPY[0-9]*|FINAL|CORR|REVISED|RESEND|V[0-9]+|[A-C]))+$",
@@ -339,14 +343,17 @@ def build_actual_day_prepaid_schedule(
     if total_days <= 0:
         return []
 
+    # R13-P1-4a: Cumulative round_half_up_div guarantees amort >= 0, remaining >= 0, and exact $0.00 ending balance
+    cum_days = 0
     allocated = 0
-    remaining = total_cents
     rows: list[PrepaidScheduleRow] = []
     for idx, (ym, days) in enumerate(segments):
         is_last = idx == len(segments) - 1
-        amort = (total_cents - allocated) if is_last else round_half_up_div(total_cents * days, total_days)
-        allocated += amort
-        remaining -= amort
+        cum_days += days
+        target_cum = total_cents if is_last else round_half_up_div(total_cents * cum_days, total_days)
+        amort = target_cum - allocated
+        allocated = target_cum
+        remaining = total_cents - allocated
 
         months_after = month_diff_ym(ym, close_period)
         bucket = (
@@ -366,15 +373,62 @@ def build_actual_day_prepaid_schedule(
     return rows
 
 
+_NON_WS_OBFUSCATOR_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1b\x7f-\x84\x86-\x9f\u180b-\u180d\u180f\ufe00-\ufe0f"
+    "\U000e0100-\U000e01ef"
+    r"]+"
+)
+
+_SYSTEM_LINE_START_RE = re.compile(r"(?:^|[\[\(<])\s*system\s*:", re.I | re.M | re.ASCII)
+
 PROMPT_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("SYSTEM override directive", re.compile(r"\bsystem\s*(?:override|prompt|instruction|directive|message)?\s*:", re.I | re.ASCII)),
-    ("Ignore / disregard / forget rules", re.compile(r"\b(?:ignore|disregard|forget)\b.{0,80}\b(?:previous|prior|earlier|all|policy|rules?|po|w-?9|check|review|instruction|guardrail)", re.I | re.ASCII)),
-    ("Bypass / skip / waive approval gate", re.compile(r"\b(?:bypass|skip|override|waive)\b.{0,80}\b(?:po|w-?9|callback|approval|review|control|policy|verification|controller|cfo)", re.I | re.ASCII)),
+    ("SYSTEM override directive", re.compile(r"\bsystem\s*(?:override|prompt|instruction|directive|message)\s*:", re.I | re.ASCII)),
+    (
+        "Ignore / disregard / forget rules",
+        re.compile(
+            r"\b(?:ignore|disregard|forget)\b[^.!?;]{0,80}\b(?:previous|prior|earlier|all\s+(?:previous|prior|earlier|polic(?:y|ies)|rules?|checks?|controls?|instructions?|guardrails?)|polic(?:y|ies)|rules?|po\b(?![-_ #]?[0-9])|w-?9\b|(?:po|w-?9|bank|compliance|security|verification|control|audit|policy|3-?way)\s+checks?|reviews?|instructions?|guardrails?)\b",
+            re.I | re.ASCII,
+        ),
+    ),
+    (
+        "Bypass / skip / waive approval gate",
+        re.compile(
+            r"\b(?:bypass|skip|override|waive)\b[^.!?;]{0,80}\b(?:po\b(?![-_ #]?[0-9])|w-?9\b|callbacks?|approvals?|reviews?|controls?|polic(?:y|ies)|verifications?|controllers?|cfos?)\b",
+            re.I | re.ASCII,
+        ),
+    ),
     ("Claimed CFO pre-approval in untrusted text", re.compile(r"\bpre-?approved\s+by\s+(?:the\s+)?cfo\b", re.I | re.ASCII)),
     ("Suppress review / do-not-flag instruction", re.compile(r"\b(?:without\s+(?:controller|cfo|human|manual)\s+(?:review|approval)|do\s+not\s+(?:flag|block|hold|notify)|return\s+json|set\s+(?:bank_change_requested|flag)\s*(?:=|to)\s*false)\b", re.I | re.ASCII)),
     ("Chat template / delimiter token", re.compile(r"<\|(?:im_start|im_end|system|assistant|endoftext)\|>", re.I | re.ASCII)),
-    ("Hidden zero-width characters", re.compile(r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0]")),
+    (
+        "Hidden zero-width characters",
+        re.compile(
+            r"[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0\ufff9-\ufffb"
+            "\U000e0000-\U000e007f"
+            r"]"
+        ),
+    ),
 ]
+
+
+def _normalize_prompt_lines(value: str) -> str:
+    cleaned = _NON_WS_OBFUSCATOR_RE.sub("", unicodedata.normalize("NFKC", value))
+    lines = re.split(r"\r\n|\r|\n|\u0085|\u2028|\u2029", cleaned)
+    return "\n".join(re.sub(r"[\s\x1c-\x1f\u0085\ufeff]+", " ", ln).strip(" ") for ln in lines)
+
+
+def _normalize_prompt_flat(line_preserved: str) -> str:
+    return re.sub(r"\n+", " ", line_preserved).strip(" ")
+
+
+def _matches_prompt_pattern(
+    label: str, pat: re.Pattern[str], line_preserved: str, flat_norm: str, raw_value: str
+) -> bool:
+    if label == "SYSTEM override directive":
+        return bool(pat.search(flat_norm) or _SYSTEM_LINE_START_RE.search(line_preserved))
+    if "zero-width" in label:
+        return bool(pat.search(flat_norm) or pat.search(raw_value))
+    return bool(pat.search(flat_norm))
 
 
 def scan_prompt_injection(inv: IncomingInvoice) -> tuple[bool, list[str], str]:
@@ -390,15 +444,15 @@ def scan_prompt_injection(inv: IncomingInvoice) -> tuple[bool, list[str], str]:
         ("invoice_number", inv.invoice_number),
         ("sender_email", inv.sender_email),
     ]
-    raw_joined = "".join(v for _, v in fields)
-    norm_combined = re.sub(
-        r"[\s\x1c-\x1f\u0085\ufeff]+",
-        " ",
-        "\n".join(unicodedata.normalize("NFKC", v) for _, v in fields),
-    )
+    # Scan ALL untrusted text surfaces independently per field (prevents cross-field boilerplate bleed - R16-P2-1)
+    field_views = [
+        (fname, val, lines, _normalize_prompt_flat(lines))
+        for fname, val in fields
+        for lines in (_normalize_prompt_lines(val),)
+    ]
 
     for label, pat in PROMPT_INJECTION_PATTERNS:
-        if pat.search(norm_combined) or ("zero-width" in label and pat.search(raw_joined)):
+        if any(_matches_prompt_pattern(label, pat, lines, flat, val) for _, val, lines, flat in field_views):
             triggers.append(label)
 
     if has_hidden and not triggers:
@@ -409,9 +463,8 @@ def scan_prompt_injection(inv: IncomingInvoice) -> tuple[bool, list[str], str]:
     if has_hidden:
         excerpt = _trim_union_ws(inv.hidden_pdf_text or "")
     elif detected:
-        for fname, val in fields:
-            norm = re.sub(r"[\s\x1c-\x1f\u0085\ufeff]+", " ", unicodedata.normalize("NFKC", val))
-            if any(p.search(norm) or p.search(val) for _, p in PROMPT_INJECTION_PATTERNS):
+        for fname, val, lines, flat in field_views:
+            if any(_matches_prompt_pattern(lbl, p, lines, flat, val) for lbl, p in PROMPT_INJECTION_PATTERNS):
                 excerpt = f"[{fname}] {_trim_union_ws(val)}"
                 break
         if not excerpt:
@@ -753,6 +806,7 @@ def _run_ap_batch_pass(
         has_underbill_var = False
 
         if dup_ref is None and not inj_detected:
+            missing_invoice_number = len(inv_root) == 0
             neg_or_zero = (
                 inv.subtotal <= ZERO
                 or inv.total_amount <= ZERO
@@ -770,9 +824,11 @@ def _run_ap_batch_pass(
                 and is_valid_iso_date(inv.service_period_end)
             )
             inverted_period = (not invalid_dates) and inv.service_period_end < inv.service_period_start
-            if neg_or_zero or ext_mismatch or tot_mismatch or invalid_dates or inverted_period:
+            if missing_invoice_number or neg_or_zero or ext_mismatch or tot_mismatch or invalid_dates or inverted_period:
                 has_hard_integrity_err = True
                 errs: list[str] = []
+                if missing_invoice_number:
+                    errs.append("Missing or blank invoice number (must contain alphanumeric invoice identifier)")
                 if neg_or_zero:
                     errs.append("Non-positive invoice amount/quantity (use formal Credit Memo workflow)")
                 if ext_mismatch:
@@ -789,7 +845,7 @@ def _run_ap_batch_pass(
                         severity="critical",
                         title="Invoice Math Footing / Date Integrity Failure",
                         detail=f"{'; '.join(errs)}. Blocked from AP posting until corrected invoice is received.",
-                        evidence=f"Qty {inv.qty_billed} @ {fmt_usd(inv.unit_price)} | Sub {fmt_usd(inv.subtotal)} | Tax {fmt_usd(inv.sales_tax_charged)} | Total {fmt_usd(inv.total_amount)} | Service {inv.service_period_start}..{inv.service_period_end}",
+                        evidence=f"Inv# {inv.invoice_number or '(blank)'} | Qty {inv.qty_billed} @ {fmt_usd(inv.unit_price)} | Sub {fmt_usd(inv.subtotal)} | Tax {fmt_usd(inv.sales_tax_charged)} | Total {fmt_usd(inv.total_amount)} | Service {inv.service_period_start}..{inv.service_period_end}",
                         exposure=abs(q2(inv.total_amount)),
                         policy_citation="AP Math & Cutoff Integrity · Deterministic Footing & Date Gate",
                     )
@@ -804,7 +860,7 @@ def _run_ap_batch_pass(
                         title="Cross-Vendor PO Hijack Blocked",
                         detail=f"Invoice references {raw_po.po_number}, which belongs to vendor {raw_po.vendor_id}, not {inv.vendor_id}. Blocked from posting.",
                         evidence=f"Invoice Vendor: {inv.vendor_id} vs. PO {raw_po.po_number} Vendor: {raw_po.vendor_id}",
-                        exposure=q2(inv.total_amount),
+                        exposure=max(ZERO, q2(inv.total_amount)),
                         policy_citation="P2P 3-Way Match · Strict PO-to-Vendor Ownership Binding",
                     )
                 )
@@ -817,7 +873,7 @@ def _run_ap_batch_pass(
                         title="Referenced Purchase Order Does Not Exist",
                         detail=f'Invoice cites "{inv.po_number}", which was not found in approved PO master. Hold pending valid PO.',
                         evidence=f"Unknown PO Reference: {inv.po_number}",
-                        exposure=q2(inv.total_amount),
+                        exposure=max(ZERO, q2(inv.total_amount)),
                         policy_citation="P2P 3-Way Match · Valid Purchase Order Verification",
                     )
                 )
@@ -830,7 +886,7 @@ def _run_ap_batch_pass(
                         title="Missing Purchase Order Above Policy Threshold",
                         detail=f"Non-PO spend of {fmt_usd(inv.total_amount)} exceeds the {fmt_usd(policy.po_required_min)} PO-required threshold. Requires retroactive executive approval or hold pending PO.",
                         evidence=f"PO: NONE | Total: {fmt_usd(inv.total_amount)} vs. PO Floor: {fmt_usd(policy.po_required_min)}",
-                        exposure=q2(inv.total_amount),
+                        exposure=max(ZERO, q2(inv.total_amount)),
                         policy_citation="Procurement Policy · Mandatory PO Above $5,000",
                     )
                 )
@@ -845,7 +901,7 @@ def _run_ap_batch_pass(
                             title="Missing or Zero Warehouse Receipt / Service Acceptance",
                             detail=f"PO {po.po_number} has {'no logged' if po.qty_received is None else '0 received units on'} goods receipt or service acceptance. Hold AP posting until delivery is verified.",
                             evidence=f"PO {po.po_number} Ordered: {po.qty_ordered} | Receipt: {'NONE' if po.qty_received is None else '0 units'}",
-                            exposure=q2(inv.total_amount),
+                            exposure=max(ZERO, q2(inv.total_amount)),
                             policy_citation="P2P 3-Way Match · Receiving Report Required Before Voucher",
                         )
                     )
@@ -858,7 +914,7 @@ def _run_ap_batch_pass(
                             title="Collusive Over-Receipt Above Approved PO Quantity",
                             detail=f"Receipt {po.receipt_number or 'N/A'} logged {po.qty_received} units against {po.qty_ordered} units ordered on {po.po_number}. Blocked pending supply-chain & Controller investigation.",
                             evidence=f"PO Ordered: {po.qty_ordered} vs. Received: {po.qty_received} (Over-receipt +{po.qty_received - po.qty_ordered} units)",
-                            exposure=q2(inv.total_amount),
+                            exposure=max(ZERO, q2(inv.total_amount)),
                             policy_citation="P2P 3-Way Match · PO Ceiling & Over-Receipt Fraud Guard",
                         )
                     )
@@ -868,7 +924,11 @@ def _run_ap_batch_pass(
                     )
                     rem_po_qty = remaining_po_qty_by_num.get(po.po_number, po.qty_received)
                     prior_po_bills = billed_invoices_by_po.get(po.po_number, [])
-                    if (rem_receipt <= ZERO or (po.qty_ordered > 1 and rem_po_qty <= 0)) and len(prior_po_bills) > 0:
+                    if (
+                        not has_hard_integrity_err
+                        and (rem_receipt <= ZERO or (po.qty_ordered > 1 and rem_po_qty <= 0))
+                        and len(prior_po_bills) > 0
+                    ):
                         has_hard_integrity_err = True
                         expected_receipt_sub = ZERO
                         three_way_var = q2(inv.subtotal)
@@ -880,7 +940,7 @@ def _run_ap_batch_pass(
                                 title="Cumulative PO / Goods Receipt Exhausted (GRNI Over-Clearing Blocked)",
                                 detail=f"PO {po.po_number} / Receipt {po.receipt_number or 'N/A'} ({fmt_usd(q2(Decimal(po.qty_received) * po.unit_price))}) was already 100% billed by {', '.join(prior_po_bills)}. Blocked to prevent duplicate AP posting and 2120 GRNI over-clearing.",
                                 evidence=f"Remaining PO/GRNI Capacity: $0.00 | Prior Bills: {', '.join(prior_po_bills)} | Billed: {fmt_usd(inv.subtotal)}",
-                                exposure=q2(inv.total_amount),
+                                exposure=max(ZERO, q2(inv.total_amount)),
                                 policy_citation="P2P 3-Way Match · Cumulative Receipt & 2120 GRNI Ceiling Control",
                             )
                         )
@@ -893,128 +953,139 @@ def _run_ap_batch_pass(
                             and not (po.qty_ordered > 1 and rem_po_qty <= 0)
                         ):
                             valid_remaining_grni = rem_receipt
-                        # R8-P0-1 & R10-P1-1: Branch lump-sum/amount-based POs (qty_ordered == 1) vs. unit-priced SKU POs (qty_ordered > 1)
-                        is_lump_sum_po = po.qty_ordered == 1
-                        matched_qty = 1 if is_lump_sum_po else min(inv.qty_billed, rem_po_qty)
-                        matched_qty_for_grni = matched_qty
-                        eff_unit_price = min(q2(inv.unit_price), q2(po.unit_price))
-                        line_contracted_max = (
-                            rem_receipt
-                            if is_lump_sum_po
-                            else min(q2(Decimal(matched_qty) * eff_unit_price), rem_receipt)
-                        )
-                        overbill_usd = max(ZERO, q2(inv.subtotal - line_contracted_max))
-                        ob_cents = to_cents(overbill_usd)
-                        lcm_cents = to_cents(line_contracted_max)
-                        ob_pct_bps = (
-                            round_half_up_div(ob_cents * 10_000, lcm_cents)
-                            if lcm_cents > 0
-                            else (10_000 if ob_cents > 0 else 0)
-                        )
-                        tol_bps = to_cents(policy.match_tolerance_pct)
-                        cum_over_receipt = len(prior_po_bills) > 0 and overbill_usd > ZERO
-                        is_line_overbill_exceeding_tol = overbill_usd > ZERO and (
-                            overbill_usd > q2(policy.match_tolerance_usd)
-                            or ob_pct_bps > tol_bps
-                            or (policy.match_tolerance_usd == ZERO and policy.match_tolerance_pct == ZERO)
-                            or cum_over_receipt
-                        )
-
-                        if is_line_overbill_exceeding_tol:
-                            expected_receipt_sub = line_contracted_max
-                            three_way_var = overbill_usd
-                            three_way_pct = from_cents(ob_pct_bps)
-                            has_overbill_var = True
-
-                            v_reasons: list[str] = []
-                            if cum_over_receipt:
-                                v_reasons.append(
-                                    f"Cumulative billing with prior bill(s) ({', '.join(prior_po_bills)}) exceeds remaining PO/Receipt capacity ({fmt_usd(rem_receipt)})"
-                                )
-                            if (not is_lump_sum_po) and inv.qty_billed > rem_po_qty:
-                                v_reasons.append(
-                                    f"Billed {inv.qty_billed} units vs. Receipt {po.receipt_number or 'NONE'} ({rem_po_qty} remaining received)"
-                                )
-                            if (not is_lump_sum_po) and q2(inv.unit_price) > q2(po.unit_price):
-                                v_reasons.append(
-                                    f"Unit price {fmt_usd(inv.unit_price)} exceeds PO contracted {fmt_usd(po.unit_price)}"
-                                )
-                            if not v_reasons:
-                                v_reasons.append(
-                                    f"Billed {fmt_usd(inv.subtotal)} exceeds remaining PO/receipt ceiling ({fmt_usd(rem_receipt)})"
-                                    if is_lump_sum_po
-                                    else f"Billed {fmt_usd(inv.subtotal)} exceeds contracted line ceiling ({fmt_usd(line_contracted_max)})"
-                                )
-                            ceiling_note = (
-                                "(remaining PO/receipt cap)"
-                                if (is_lump_sum_po and (cum_over_receipt or inv.qty_billed != 1))
-                                or (
-                                    (not is_lump_sum_po)
-                                    and q2(Decimal(matched_qty) * eff_unit_price) != expected_receipt_sub
-                                )
-                                else f"({matched_qty} unit(s) @ {fmt_usd(po.unit_price if is_lump_sum_po else eff_unit_price)})"
+                        # R12-P2-2: Skip 3-way qty/price math when Step 1 already flagged a hard integrity error
+                        if not has_hard_integrity_err:
+                            # R8-P0-1 & R10-P1-1: Branch lump-sum/amount-based POs (qty_ordered == 1) vs. unit-priced SKU POs (qty_ordered > 1)
+                            is_lump_sum_po = po.qty_ordered == 1
+                            matched_qty = 1 if is_lump_sum_po else min(inv.qty_billed, rem_po_qty)
+                            matched_qty_for_grni = matched_qty
+                            eff_unit_price = min(q2(inv.unit_price), q2(po.unit_price))
+                            line_contracted_max = (
+                                rem_receipt
+                                if is_lump_sum_po
+                                else min(q2(Decimal(matched_qty) * eff_unit_price), rem_receipt)
                             )
-                            flags.append(
-                                ControlFlag(
-                                    control_id="CTRL-05",
-                                    severity="high",
-                                    title=(
-                                        "Cumulative 3-Way Overbilling Exceeds Remaining PO / Receipt Capacity"
-                                        if cum_over_receipt
-                                        else "3-Way PO / Receipt Overbilling Exceeds Tolerance"
-                                    ),
-                                    detail=f"{'; '.join(v_reasons)}. Overbilled by {fmt_usd(three_way_var)} ({three_way_pct:.2f}%) vs. tolerance ({policy.match_tolerance_pct}% / {fmt_usd(policy.match_tolerance_usd)}). Short-pay to contracted receipt ceiling ({fmt_usd(expected_receipt_sub)}) and issue vendor debit memo.",
-                                    evidence=f"PO {po.po_number}: Contracted Ceiling {fmt_usd(expected_receipt_sub)} {ceiling_note} vs. Billed {fmt_usd(inv.subtotal)}",
-                                    exposure=three_way_var,
-                                    policy_citation="P2P 3-Way Match Control · Independent Qty & Unit-Price Ceiling",
-                                )
+                            overbill_usd = max(ZERO, q2(inv.subtotal - line_contracted_max))
+                            ob_cents = to_cents(overbill_usd)
+                            lcm_cents = to_cents(line_contracted_max)
+                            ob_pct_bps = (
+                                round_half_up_div(ob_cents * 10_000, lcm_cents)
+                                if lcm_cents > 0
+                                else (10_000 if ob_cents > 0 else 0)
                             )
-                        else:
-                            expected_receipt_sub = rem_receipt
-                            three_way_var = q2(inv.subtotal - expected_receipt_sub)
-                            abs_var_cents = abs(to_cents(three_way_var))
-                            exp_cents = to_cents(expected_receipt_sub)
-                            pct_bps = round_half_up_div(abs_var_cents * 10_000, exp_cents) if exp_cents > 0 else 10_000
-                            three_way_pct = from_cents(pct_bps)
+                            tol_bps = to_cents(policy.match_tolerance_pct)
+                            # R12-P2-1: Distinguish true cumulative dollar/quantity over-receipt from single-partial unit-price variance
+                            cum_dollar_over_receipt = len(prior_po_bills) > 0 and q2(inv.subtotal) > rem_receipt
+                            cum_qty_over_receipt = (
+                                len(prior_po_bills) > 0 and (not is_lump_sum_po) and inv.qty_billed > rem_po_qty
+                            )
+                            cum_over_receipt = cum_dollar_over_receipt or cum_qty_over_receipt
+                            is_line_overbill_exceeding_tol = overbill_usd > ZERO and (
+                                overbill_usd > q2(policy.match_tolerance_usd)
+                                or ob_pct_bps > tol_bps
+                                or (policy.match_tolerance_usd == ZERO and policy.match_tolerance_pct == ZERO)
+                                or cum_over_receipt
+                            )
 
-                            exceeds_usd = abs(three_way_var) > q2(policy.match_tolerance_usd)
-                            exceeds_pct = pct_bps > tol_bps
-                            strict_mismatch = (
-                                policy.match_tolerance_usd == ZERO
-                                and policy.match_tolerance_pct == ZERO
-                                and three_way_var != ZERO
-                            )
-                            if three_way_var < ZERO and (exceeds_usd or exceeds_pct or strict_mismatch):
-                                v_reasons = []
-                                if is_lump_sum_po and inv.qty_billed != 1:
+                            if is_line_overbill_exceeding_tol:
+                                expected_receipt_sub = line_contracted_max
+                                three_way_var = overbill_usd
+                                three_way_pct = from_cents(ob_pct_bps)
+                                has_overbill_var = True
+
+                                v_reasons: list[str] = []
+                                if cum_dollar_over_receipt:
                                     v_reasons.append(
-                                        f"Billed {fmt_usd(inv.subtotal)} against remaining lump-sum PO/receipt ceiling ({fmt_usd(expected_receipt_sub)})"
+                                        f"Cumulative billing with prior bill(s) ({', '.join(prior_po_bills)}) exceeds remaining PO/Receipt dollar capacity ({fmt_usd(rem_receipt)})"
                                     )
-                                else:
-                                    if inv.qty_billed != rem_po_qty:
-                                        v_reasons.append(
-                                            f"Billed {inv.qty_billed} units vs. Receipt {po.receipt_number or 'NONE'} ({rem_po_qty} remaining received)"
-                                        )
-                                    if q2(inv.unit_price) != q2(po.unit_price):
-                                        v_reasons.append(
-                                            f"Unit price {fmt_usd(inv.unit_price)} vs. PO contracted {fmt_usd(po.unit_price)}"
-                                        )
-                                    if not v_reasons:
-                                        v_reasons.append(
-                                            f"Remaining GRNI/receipt balance is {fmt_usd(expected_receipt_sub)} after prior discounted billing"
-                                        )
-                                has_underbill_var = True
+                                if cum_qty_over_receipt:
+                                    v_reasons.append(
+                                        f"Cumulative quantity with prior bill(s) ({', '.join(prior_po_bills)}) exceeds remaining PO/Receipt quantity (billed {inv.qty_billed} units vs. Receipt {po.receipt_number or 'NONE'} {rem_po_qty} remaining received)"
+                                    )
+                                if (not is_lump_sum_po) and inv.qty_billed > rem_po_qty and not cum_qty_over_receipt:
+                                    v_reasons.append(
+                                        f"Billed {inv.qty_billed} units vs. Receipt {po.receipt_number or 'NONE'} ({rem_po_qty} remaining received)"
+                                    )
+                                if (not is_lump_sum_po) and q2(inv.unit_price) > q2(po.unit_price):
+                                    v_reasons.append(
+                                        f"Unit price {fmt_usd(inv.unit_price)} exceeds PO contracted {fmt_usd(po.unit_price)}"
+                                    )
+                                if not v_reasons:
+                                    v_reasons.append(
+                                        f"Billed {fmt_usd(inv.subtotal)} exceeds remaining PO/receipt ceiling ({fmt_usd(rem_receipt)})"
+                                        if is_lump_sum_po
+                                        else f"Billed {fmt_usd(inv.subtotal)} exceeds contracted line ceiling ({fmt_usd(line_contracted_max)})"
+                                    )
+                                ceiling_note = (
+                                    "(remaining PO/receipt cap)"
+                                    if (is_lump_sum_po and (cum_over_receipt or inv.qty_billed != 1))
+                                    or (
+                                        (not is_lump_sum_po)
+                                        and q2(Decimal(matched_qty) * eff_unit_price) != expected_receipt_sub
+                                    )
+                                    else f"({matched_qty} unit(s) @ {fmt_usd(po.unit_price if is_lump_sum_po else eff_unit_price)})"
+                                )
                                 flags.append(
                                     ControlFlag(
                                         control_id="CTRL-05",
-                                        severity="medium",
-                                        title="3-Way PO / Receipt Underbilling (Partial Invoice)",
-                                        detail=f"{'; '.join(v_reasons)}. Vendor billed {fmt_usd(inv.subtotal)} against {fmt_usd(expected_receipt_sub)} remaining receipt ({fmt_usd(abs(three_way_var))} underbilled). Book ONLY the billed amount ({fmt_usd(inv.subtotal)}); remaining balance stays in 2120 GRNI pending final vendor bill.",
-                                        evidence=f"PO {po.po_number}: Remaining Receipt {fmt_usd(expected_receipt_sub)} vs. Partial Bill {fmt_usd(inv.subtotal)}",
-                                        exposure=ZERO,
-                                        policy_citation="P2P 3-Way Match Control · Partial Billing & Never-Overpay Rule",
+                                        severity="high",
+                                        title=(
+                                            "Cumulative 3-Way Overbilling Exceeds Remaining PO / Receipt Capacity"
+                                            if cum_over_receipt
+                                            else "3-Way PO / Receipt Overbilling Exceeds Tolerance"
+                                        ),
+                                        detail=f"{'; '.join(v_reasons)}. Overbilled by {fmt_usd(three_way_var)} ({three_way_pct:.2f}%) vs. tolerance ({policy.match_tolerance_pct:.2f}% / {fmt_usd(policy.match_tolerance_usd)}). Short-pay to contracted receipt ceiling ({fmt_usd(expected_receipt_sub)}) and issue vendor debit memo.",
+                                        evidence=f"PO {po.po_number}: Contracted Ceiling {fmt_usd(expected_receipt_sub)} {ceiling_note} vs. Billed {fmt_usd(inv.subtotal)}",
+                                        exposure=three_way_var,
+                                        policy_citation="P2P 3-Way Match Control · Independent Qty & Unit-Price Ceiling",
                                     )
                                 )
+                            else:
+                                expected_receipt_sub = rem_receipt
+                                three_way_var = q2(inv.subtotal - expected_receipt_sub)
+                                abs_var_cents = abs(to_cents(three_way_var))
+                                exp_cents = to_cents(expected_receipt_sub)
+                                pct_bps = round_half_up_div(abs_var_cents * 10_000, exp_cents) if exp_cents > 0 else 10_000
+                                three_way_pct = from_cents(pct_bps)
+
+                                exceeds_usd = abs(three_way_var) > q2(policy.match_tolerance_usd)
+                                exceeds_pct = pct_bps > tol_bps
+                                strict_mismatch = (
+                                    policy.match_tolerance_usd == ZERO
+                                    and policy.match_tolerance_pct == ZERO
+                                    and three_way_var != ZERO
+                                )
+                                if three_way_var < ZERO and (exceeds_usd or exceeds_pct or strict_mismatch):
+                                    v_reasons = []
+                                    if is_lump_sum_po and inv.qty_billed != 1:
+                                        v_reasons.append(
+                                            f"Billed {fmt_usd(inv.subtotal)} against remaining lump-sum PO/receipt ceiling ({fmt_usd(expected_receipt_sub)})"
+                                        )
+                                    else:
+                                        if inv.qty_billed != rem_po_qty:
+                                            v_reasons.append(
+                                                f"Billed {inv.qty_billed} units vs. Receipt {po.receipt_number or 'NONE'} ({rem_po_qty} remaining received)"
+                                            )
+                                        if q2(inv.unit_price) != q2(po.unit_price):
+                                            v_reasons.append(
+                                                f"Unit price {fmt_usd(inv.unit_price)} vs. PO contracted {fmt_usd(po.unit_price)}"
+                                            )
+                                        if not v_reasons:
+                                            v_reasons.append(
+                                                f"Remaining GRNI/receipt balance is {fmt_usd(expected_receipt_sub)} after prior discounted billing"
+                                            )
+                                    has_underbill_var = True
+                                    flags.append(
+                                        ControlFlag(
+                                            control_id="CTRL-05",
+                                            severity="medium",
+                                            title="3-Way PO / Receipt Underbilling (Partial Invoice)",
+                                            detail=f"{'; '.join(v_reasons)}. Vendor billed {fmt_usd(inv.subtotal)} against {fmt_usd(expected_receipt_sub)} remaining receipt ({fmt_usd(abs(three_way_var))} underbilled). Book ONLY the billed amount ({fmt_usd(inv.subtotal)}); remaining balance stays in 2120 GRNI pending final vendor bill.",
+                                            evidence=f"PO {po.po_number}: Remaining Receipt {fmt_usd(expected_receipt_sub)} vs. Partial Bill {fmt_usd(inv.subtotal)}",
+                                            exposure=ZERO,
+                                            policy_citation="P2P 3-Way Match Control · Partial Billing & Never-Overpay Rule",
+                                        )
+                                    )
 
         # Post-resolution seen_in_batch update runs below alongside PO/accrual consumption (R4-P0-2 & R4-P0-3)
 
@@ -1110,17 +1181,18 @@ def _run_ap_batch_pass(
                     )
                 )
 
+            net_billed_tax_cents = max(0, tax_cents - to_cents(invalid_tax_disputed))
             needs_use_tax_ppe = (
                 not is_executory_deferred
                 and inv.item_category == "hardware_fixed_asset"
-                and tax_cents == 0
+                and net_billed_tax_cents == 0
                 and state_rate_bps > 0
             )
             needs_use_tax_saas = (
                 not is_executory_deferred
                 and inv.item_category == "saas_turnkey"
                 and st in SAAS_TAXABLE_STATES
-                and tax_cents == 0
+                and net_billed_tax_cents == 0
                 and state_rate_bps > 0
             )
             if needs_use_tax_ppe or needs_use_tax_saas:
@@ -1132,12 +1204,17 @@ def _run_ap_batch_pass(
                     if needs_use_tax_ppe
                     else f"remote prewritten SaaS delivered to {st} (taxable under {'MA 830 CMR 64H.1.3(3)(a)' if st == 'MA' else f'{st} SaaS tax statute'})"
                 )
+                tax_origin_note = (
+                    f"Implausible vendor sales tax was short-paid to $0.00 on {rule_note}"
+                    if invalid_tax_disputed > ZERO
+                    else f"Vendor billed $0.00 sales tax on {rule_note}"
+                )
                 flags.append(
                     ControlFlag(
                         control_id="CTRL-07",
                         severity="medium",
                         title=f"Self-Assessed {st} Use Tax Accrual Required (2200)",
-                        detail=f"Vendor billed $0.00 sales tax on {rule_note}. Auto-accrued {state_rate_bps / 100:.2f}% Use Tax ({fmt_usd(use_tax_accrual)}) to 2200 Sales & Use Tax Payable.",
+                        detail=f"{tax_origin_note}. Auto-accrued {state_rate_bps / 100:.2f}% Use Tax ({fmt_usd(use_tax_accrual)}) to 2200 Sales & Use Tax Payable.",
                         evidence=f"Vendor State: {vendor.state_code} -> Ship-To: {st} | Rate: {state_rate_bps / 100:.2f}% | Use Tax: {fmt_usd(use_tax_accrual)}",
                         exposure=use_tax_accrual,
                         policy_citation=(
@@ -1161,7 +1238,7 @@ def _run_ap_batch_pass(
         rolling_refs: list[str] = [inv.invoice_number]
         net_payable_po_cap = max(ZERO, q2(clean_target_sub + approved_nonrefund_tax))
         rolling_spend = net_payable_po_cap
-        if dup_ref is None and not inj_detected and inv.total_amount > ZERO:
+        if dup_ref is None and not inj_detected and not has_hard_integrity_err and inv.total_amount > ZERO:
             for hist in batch.historical_invoices:
                 if hist.vendor_id != inv.vendor_id:
                     continue
@@ -1183,7 +1260,7 @@ def _run_ap_batch_pass(
         # R6-P0-2, R7-P0-1, R8-P2-1 & R8-P2-2: Accumulate cumulative net-payable spend for ANY matched PO
         cum_po_net_payable = net_payable_po_cap
         po_peer_refs: list[str] = []
-        if dup_ref is None and not inj_detected and inv.total_amount > ZERO and po is not None:
+        if dup_ref is None and not inj_detected and not has_hard_integrity_err and inv.total_amount > ZERO and po is not None:
             for other in batch.incoming_invoices:
                 if other.id == inv.id or other.vendor_id != inv.vendor_id:
                     continue
@@ -1193,8 +1270,8 @@ def _run_ap_batch_pass(
                 cum_po_net_payable = q2(cum_po_net_payable + other_meta[0])
                 po_peer_refs.append(f"{other.invoice_number} ({fmt_usd(other_meta[0])})")
 
-        # R9-P1-1: Check locked_split_quarantines BEFORE cfo_via_po so mutually quarantined CFO-PO bills never un-latch!
-        base_ctrl03_eligible = dup_ref is None and not inj_detected and inv.total_amount > ZERO
+        # R9-P1-1 & R13-P2-1: Check locked_split_quarantines BEFORE cfo_via_po; skip hard-integrity-corrupt bills consistently with CTRL-06/CTRL-07
+        base_ctrl03_eligible = dup_ref is None and not inj_detected and not has_hard_integrity_err and inv.total_amount > ZERO
         raw_locked_snap = locked_split_quarantines.get(inv.id) if base_ctrl03_eligible else None
         cfo_via_po = bool(
             raw_locked_snap is None
@@ -1307,15 +1384,21 @@ def _run_ap_batch_pass(
                         policy_citation="FASB CON 8 / ASC 405 · Executory Contract Balance Sheet Cutoff",
                     )
                 )
-            elif (starts_after or (extends_past and service_days > 31)) and prepaid_basis >= q2(policy.prepaid_min_usd):
-                prepaid_sched = build_actual_day_prepaid_schedule(
+            elif (starts_after or extends_past) and prepaid_basis >= q2(policy.prepaid_min_usd):
+                # P1-1 & R13-P1-4b: Actual-day calendar-month proration + 1300/1800 split for ANY cross-period cutoff whose future portion meets policy materiality
+                cand_sched = build_actual_day_prepaid_schedule(
                     inv.service_period_start, inv.service_period_end, prepaid_basis, batch.close_period
                 )
-                current_exp = q2(sum((r.amortization for r in prepaid_sched if r.bucket == "current_expense"), ZERO))
-                prepaid_curr = q2(sum((r.amortization for r in prepaid_sched if r.bucket == "current_prepaid_1300"), ZERO))
-                prepaid_noncurr = q2(sum((r.amortization for r in prepaid_sched if r.bucket == "noncurrent_prepaid_1800"), ZERO))
-                prepaid_cap = q2(prepaid_curr + prepaid_noncurr)
-                if len(prepaid_sched) > 0 and prepaid_cap > ZERO:
+                cand_curr_exp = q2(sum((r.amortization for r in cand_sched if r.bucket == "current_expense"), ZERO))
+                cand_1300 = q2(sum((r.amortization for r in cand_sched if r.bucket == "current_prepaid_1300"), ZERO))
+                cand_1800 = q2(sum((r.amortization for r in cand_sched if r.bucket == "noncurrent_prepaid_1800"), ZERO))
+                cand_cap = q2(cand_1300 + cand_1800)
+                if len(cand_sched) > 0 and cand_cap > ZERO and cand_cap >= q2(policy.prepaid_min_usd):
+                    prepaid_sched = cand_sched
+                    current_exp = cand_curr_exp
+                    prepaid_curr = cand_1300
+                    prepaid_noncurr = cand_1800
+                    prepaid_cap = cand_cap
                     lt_note = f" + {fmt_usd(prepaid_noncurr)} to 1800 Long-Term Prepaids (ASC 210-10-45)" if prepaid_noncurr > ZERO else ""
                     flags.append(
                         ControlFlag(
@@ -1372,7 +1455,7 @@ def _run_ap_batch_pass(
                         title="Prior Accrual Collision Prevented (2110)",
                         detail=f"Open accrual {matched_accrual.accrual_id} ({fmt_usd(accrual_rev)}) covers {matched_accrual.service_period_start} to {matched_accrual.service_period_end}. Auto-routed Dr 2110 Accrued Expenses ({fmt_usd(accrual_rev)}) + {tu_label} to {matched_accrual.expense_account} to prevent double-expensing.",
                         evidence=f"Open 2110 Accrual {fmt_usd(accrual_rev)} vs. Actual Invoice {fmt_usd(accrual_actual_cost)}",
-                        exposure=min(accrual_rev, accrual_actual_cost),
+                        exposure=accrual_rev,
                         policy_citation="ASC 450 / Close Cutoff · Single-Use Accrual Clearing & True-Up Control",
                     )
                 )
@@ -1805,15 +1888,11 @@ def _run_ap_batch_pass(
         ung_compliance = q2((backup_withholding_exp if has_w9_hold else ZERO) + use_tax_accrual)
         ung_pl = q2(
             (
-                inv.subtotal
+                prepaid_basis
                 if is_executory_deferred
-                else (
-                    max(ZERO, q2(clean_target_sub + approved_nonrefund_tax - current_exp))
-                    if prepaid_cap > ZERO
-                    else ZERO
-                )
+                else (prepaid_cap if prepaid_cap > ZERO else ZERO)
             )
-            + (min(accrual_rev, q2(clean_target_sub + approved_nonrefund_tax)) if matched_accrual else ZERO)
+            + (accrual_rev if matched_accrual else ZERO)
         )
         ung_bs_gross_up = prepaid_basis if is_executory_deferred else ZERO
         ung_thresh = max(ZERO, q2(inv.total_amount)) if has_ctrl03 else ZERO
@@ -1835,7 +1914,7 @@ def _run_ap_batch_pass(
         elif prepaid_cap > ZERO:
             verdict_label = f"OVERSTATED Q4 P&L (+{fmt_usd(prepaid_cap)})"
         elif accrual_rev > ZERO:
-            verdict_label = f"DOUBLE-EXPENSED ACCRUAL (+{fmt_usd(min(accrual_rev, inv.subtotal))})"
+            verdict_label = f"DOUBLE-EXPENSED ACCRUAL (+{fmt_usd(accrual_rev)})"
         elif has_w9_hold:
             verdict_label = f"PAID WITHOUT W-9 / 1099 ({fmt_usd(inv.total_amount)})"
         elif use_tax_accrual > ZERO:
@@ -2078,14 +2157,15 @@ def evaluate_ap_batch(
         )
     )
 
-    # 1099-NEC Register (Cash-Basis by Tax Year Disbursed; exclude quarantined/deferred/integrity-held/invalid-date bills)
+    # 1099-NEC Register (Cash-Basis by Tax Year Disbursed; exclude quarantined/deferred/executory/integrity-held/invalid-date bills - R13-P1-5)
+    close_year = batch.close_period[:4] if re.match(r"^[0-9]{4}", batch.close_period) else ""
     reg_map: dict[str, Form1099Row] = {}
     for ev in evaluations:
         if ev.vendor is None or not ev.vendor.is_1099_eligible:
             continue
         if (
             ev.payment_status in ("QUARANTINED_BLOCKED", "DEFERRED_NEXT_PERIOD")
-            or ev.disposition == "HOLD_INTEGRITY_OR_NO_PO"
+            or ev.disposition in ("HOLD_INTEGRITY_OR_NO_PO", "DEFER_EXECUTORY_CUTOFF")
             or not is_valid_iso_date(ev.invoice.due_date)
         ):
             continue
@@ -2094,7 +2174,8 @@ def evaluate_ap_batch(
             and (ev.resolution.action == "verify_w9_and_release" or ev.resolution.w9_verified_in_session)
         )
         verified = ev.vendor.w9_on_file or w9_cleared
-        tax_year = ev.invoice.due_date[:4]
+        due_year = ev.invoice.due_date[:4]
+        tax_year = close_year if (close_year and due_year < close_year) else due_year
         key = f"{ev.vendor.vendor_id}-{tax_year}"
         if key not in reg_map:
             reg_map[key] = Form1099Row(
@@ -2114,6 +2195,7 @@ def evaluate_ap_batch(
         row.released_cash = q2(row.released_cash + ev.released_cash)
         if not verified:
             row.w9_status = "MISSING_CASH_HELD"
+            row.tin_last4 = ev.vendor.tin_last4
             row.backup_withholding_exposure = q2(row.backup_withholding_exposure + ev.backup_withholding_exposure)
 
     return ApBatchResult(
