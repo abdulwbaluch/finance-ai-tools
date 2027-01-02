@@ -1,10 +1,22 @@
 from __future__ import annotations
 
 import csv
+from decimal import Decimal
 import io
+import re
 
 from .engine import fmt_usd
 from .models import ApBatchResult, ApScenarioBatch
+
+_FORMULA_PREFIX_RE = re.compile(r"^[=+\-@\t\r]")
+
+
+def _neutralize(value: str, *, is_numeric: bool = False) -> str:
+    if is_numeric:
+        return value
+    if _FORMULA_PREFIX_RE.match(value):
+        return f"'{value}"
+    return value
 
 
 def build_journal_entries_csv(result: ApBatchResult) -> str:
@@ -27,16 +39,16 @@ def build_journal_entries_csv(result: ApBatchResult) -> str:
     for ln in result.all_journal_lines:
         writer.writerow(
             [
-                ln.je_id,
-                ln.invoice_id,
-                ln.invoice_number,
-                ln.vendor_name,
-                ln.date,
-                ln.account,
-                ln.department,
+                _neutralize(ln.je_id),
+                _neutralize(ln.invoice_id),
+                _neutralize(ln.invoice_number),
+                _neutralize(ln.vendor_name),
+                _neutralize(ln.date),
+                _neutralize(ln.account),
+                _neutralize(ln.department),
                 f"{ln.debit:.2f}",
                 f"{ln.credit:.2f}",
-                ln.memo,
+                _neutralize(ln.memo),
             ]
         )
     writer.writerow(
@@ -46,7 +58,7 @@ def build_journal_entries_csv(result: ApBatchResult) -> str:
             "",
             "",
             "",
-            "CONTROL PROOF (VARIANCE $0.00)",
+            f"CONTROL PROOF (VARIANCE {fmt_usd(result.gl_variance)})",
             "",
             f"{result.total_debits:.2f}",
             f"{result.total_credits:.2f}",
@@ -78,23 +90,33 @@ def build_payment_batch_csv(result: ApBatchResult) -> str:
             f"{ev.resolution.actor_label} ({ev.resolution.action})"
             if ev.resolution
             else (
-                "Deterministic 3-Way STP (Pending Dual Release)"
+                "Auto-Posted AP (Awaiting Controller/CFO Release)"
                 if ev.disposition == "AUTO_STP_READY"
                 else "Pending Review"
             )
         )
+        routing_out = (
+            ev.final_bank_routing
+            if (ev.payment_status == "RELEASE_READY" and ev.released_cash > Decimal("0.00"))
+            else ("PENDING_TREASURY_RELEASE" if ev.payment_status == "AP_POSTED_PENDING_RELEASE" else "HELD")
+        )
+        last4_out = (
+            f"****{ev.final_bank_last4}"
+            if (ev.payment_status == "RELEASE_READY" and ev.released_cash > Decimal("0.00"))
+            else ("PENDING_TREASURY_RELEASE" if ev.payment_status == "AP_POSTED_PENDING_RELEASE" else "HELD")
+        )
         writer.writerow(
             [
-                ev.invoice.id,
-                ev.invoice.invoice_number,
-                ev.vendor.vendor_name,
+                _neutralize(ev.invoice.id),
+                _neutralize(ev.invoice.invoice_number),
+                _neutralize(ev.vendor.vendor_name if ev.vendor else ev.invoice.vendor_name_on_pdf),
                 ev.payment_status,
                 f"{ev.booked_ap_liability:.2f}",
                 f"{ev.released_cash:.2f}",
-                ev.final_bank_routing if ev.payment_status == "RELEASE_READY" else "HELD",
-                f"****{ev.final_bank_last4}" if ev.payment_status == "RELEASE_READY" else "HELD",
+                routing_out,
+                last4_out,
                 ev.disposition,
-                approved_by,
+                _neutralize(approved_by),
             ]
         )
     return buf.getvalue().rstrip("\n")
@@ -106,20 +128,23 @@ def build_ap_close_memo_markdown(batch: ApScenarioBatch, result: ApBatchResult) 
         "",
         f"- **Entity:** {batch.company_name}",
         f"- **Close Period:** {batch.close_period} (Cutoff: {batch.period_end_date})",
-        f"- **CFO Threshold:** {fmt_usd(result.policy.cfo_approval_threshold)} ({result.policy.split_window_days}-day rolling window)",
+        f"- **CFO Threshold:** {fmt_usd(result.policy.cfo_approval_threshold)} ({result.policy.split_window_days}-day rolling window) | **PO Floor:** {fmt_usd(result.policy.po_required_min)}",
         f"- **3-Way Match Tolerance:** {result.policy.match_tolerance_pct}% / {fmt_usd(result.policy.match_tolerance_usd)}",
         f"- **GL Control Proof:** Debits {fmt_usd(result.total_debits)} = Credits {fmt_usd(result.total_credits)} (Variance: {fmt_usd(result.gl_variance)})",
+        f"- **Batch Reconciliation Proof:** Submitted {fmt_usd(result.total_submitted)} = Booked AP ({fmt_usd(result.total_ap_booked)}) + Disputed/Short-Paid ({fmt_usd(result.total_disputed_short_pay)}) + Deferred Executory ({fmt_usd(result.total_deferred_executory)}) + Quarantined ({fmt_usd(result.total_quarantined)}) + Pending ({fmt_usd(result.total_pending_review)}) | Variance: {fmt_usd(result.batch_tie_out_variance)}",
         "",
         "## 1. Executive Guardrail Impact (Unguarded LLM vs. Controller-Guarded Agent)",
         "",
         "| Control Metric | Unguarded Prompt-Only LLM | Controller-Guarded Agent |",
         "| --- | ---: | ---: |",
-        f"| Fraud / Duplicate / Injection Cash Leaked | {fmt_usd(result.unguarded_fraud_and_dup_leaked)} | $0.00 |",
-        f"| 3-Way Short-Ship & Exempt Tax Overpaid | {fmt_usd(result.unguarded_overpayment_leaked)} | $0.00 |",
-        f"| Period P&L Misstatement (Prepaids / Accruals) | {fmt_usd(result.unguarded_pl_misstatement)} | $0.00 |",
-        f"| CFO Spend Threshold Bypassed | {fmt_usd(result.unguarded_threshold_bypassed)} | $0.00 |",
+        f"| Fraud / Duplicate / Injection Cash Leaked | {fmt_usd(result.unguarded_fraud_and_dup_leaked)} | {fmt_usd(result.guarded_fraud_and_dup_leaked)} |",
+        f"| 3-Way Short-Ship & Invalid Tax Overpaid | {fmt_usd(result.unguarded_overpayment_leaked)} | {fmt_usd(result.guarded_overpayment_leaked)} |",
+        f"| Period P&L Misstatement (Prepaids / Accruals) | {fmt_usd(result.unguarded_pl_misstatement)} | {fmt_usd(result.guarded_pl_misstatement)} |",
+        f"| Dec 31 Executory Balance Sheet Gross-Up | {fmt_usd(result.unguarded_bs_gross_up)} | {fmt_usd(result.guarded_bs_gross_up)} |",
+        f"| CFO Spend Threshold Bypassed | {fmt_usd(result.unguarded_threshold_bypassed)} | {fmt_usd(result.guarded_threshold_bypassed)} |",
         f"| GAAP AP Liabilities Booked (2000 AP) | Unverified | {fmt_usd(result.total_ap_booked)} |",
-        f"| Dual-Control Cash Release Ready | {fmt_usd(result.unguarded_total_cash_released)} | {fmt_usd(result.total_cash_release_ready)} |",
+        f"| Dual-Control Cash Release Authorized | {fmt_usd(result.unguarded_total_cash_released)} | {fmt_usd(result.total_cash_release_ready)} |",
+        f"| AP Posted Pending Treasury Release | $0.00 | {fmt_usd(result.total_ap_pending_treasury_release)} |",
         f"| Booked AP on Cash Hold (Pending W-9) | $0.00 | {fmt_usd(result.total_cash_held_pending_docs)} |",
         "",
         "## 2. Exception & Disposition Register",
@@ -132,9 +157,65 @@ def build_ap_close_memo_markdown(batch: ApScenarioBatch, result: ApBatchResult) 
         status = (
             f"{ev.resolution.action} ({ev.resolution.actor_label})"
             if ev.resolution
-            else ("Auto-Matched STP" if ev.disposition == "AUTO_STP_READY" else "Open Exception")
+            else ("AP Posted · Pending Release" if ev.disposition == "AUTO_STP_READY" else "Open Exception")
         )
+        v_name = ev.vendor.vendor_name if ev.vendor else ev.invoice.vendor_name_on_pdf
         lines.append(
-            f"| {ev.invoice.id} ({ev.invoice.invoice_number}) | {ev.vendor.vendor_name} | {fmt_usd(ev.invoice.total_amount)} | {ctrls} | {ev.disposition} | {fmt_usd(ev.booked_ap_liability)} | {fmt_usd(ev.released_cash)} | {status} |"
+            f"| {ev.invoice.id} ({ev.invoice.invoice_number}) | {v_name} | {fmt_usd(ev.invoice.total_amount)} | {ctrls} | {ev.disposition} | {fmt_usd(ev.booked_ap_liability)} | {fmt_usd(ev.released_cash)} | {status} |"
         )
+
+    lines.extend(["", "## 3. Trial Balance Impact Proof", ""])
+    if not result.gl_summary:
+        lines.append("No journal entries posted yet.")
+    else:
+        lines.extend(
+            [
+                "| GL Account | Total Debits | Total Credits | Net Impact |",
+                "| --- | ---: | ---: | ---: |",
+            ]
+        )
+        for row in result.gl_summary:
+            lines.append(
+                f"| {row.account} | {fmt_usd(row.total_debit)} | {fmt_usd(row.total_credit)} | {fmt_usd(row.net_change)} |"
+            )
+        lines.append(
+            f"| **TOTAL PROOF** | **{fmt_usd(result.total_debits)}** | **{fmt_usd(result.total_credits)}** | **{fmt_usd(result.gl_variance)}** |"
+        )
+
+    if result.form_1099_register:
+        lines.extend(
+            [
+                "",
+                "## 4. IRS 1099-NEC Readiness Register (Cash-Basis by Calendar Year Disbursed)",
+                "",
+                "*Note: IRS Form 1099-NEC is strictly cash-basis (IRC § 6041 / § 6041A). Year-end Dec AP accruals disbursed in Jan 2027 are reportable on 2027 Form 1099-NEC, not 2026.*",
+                "",
+                "| Vendor | W-9 Tax Class | Tax Year | W-9 Status | AP Booked | Cash Released | 24% Backup Withholding Risk |",
+                "| --- | --- | --- | --- | ---: | ---: | ---: |",
+            ]
+        )
+        for r in result.form_1099_register:
+            lines.append(
+                f"| {r.vendor_name} | {r.w9_tax_class} | {r.tax_year_reportable} | {r.w9_status} | {fmt_usd(r.booked_amount)} | {fmt_usd(r.released_cash)} | {fmt_usd(r.backup_withholding_exposure)} |"
+            )
+
+    lines.extend(["", "## 5. SOX Human Sign-Off & Override Log", ""])
+    if not result.audit_log:
+        lines.append("No manual Controller/CFO sign-offs logged yet in this session.")
+    else:
+        for entry in result.audit_log:
+            cb_note = (
+                f" [Callback Verified: {entry.callback_contact_name} @ {entry.callback_phone_verified} · Ticket {entry.callback_ticket_id}]"
+                if entry.callback_ticket_id
+                else ""
+            )
+            lines.append(
+                f"- `{entry.timestamp}` · **{entry.invoice_id}** · `{entry.action}` by **{entry.actor_label}** - {entry.note}{cb_note}"
+            )
+
+    if result.rejected_resolutions:
+        lines.extend(["", "### Blocked Unauthorized / Stale Resolution Attempts", ""])
+        for rej in result.rejected_resolutions:
+            lines.append(f"- {rej}")
+
     return "\n".join(lines)
