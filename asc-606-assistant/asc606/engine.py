@@ -461,6 +461,57 @@ def run_asc606_engine(
     any_agent_passthrough_preview = partner_passthrough_total > ZERO
     sorted_milestones = sorted(contract.billing_schedule, key=lambda b: b.invoice_date)
 
+    # Precompute enforceable billing tranches for single- and multi-POB TFC ramp contracts (ASC 606-10-25-3)
+    tfc_tranche_by_pob: dict[str, list[Decimal]] = {}
+    if tfc_enforced and len(sorted_milestones) >= 2 and not contract.amendment:
+        tranche_rev = [
+            q2(b.amount - (b.partner_passthrough_amount if any_agent_passthrough_preview else ZERO))
+            for b in sorted_milestones
+        ]
+        second_date = sorted_milestones[1].invoice_date
+        multi_tranche_pobs = [
+            a for a in allocated if a.recognition_pattern == "over_time" and a.end_date >= second_date
+        ]
+        multi_ids = {a.id for a in multi_tranche_pobs}
+        tranche_avail = list(tranche_rev)
+        for other in allocated:
+            if other.id in multi_ids:
+                continue
+            anchor_date = other.delivery_date or other.start_date
+            t_idx = 0
+            for i, b in enumerate(sorted_milestones):
+                if b.invoice_date <= anchor_date:
+                    t_idx = i
+            tranche_avail[t_idx] = q2(tranche_avail[t_idx] - other.allocated_price)
+        multi_total = q2(sum((a.allocated_price for a in multi_tranche_pobs), ZERO))
+        avail_total = q2(sum(tranche_avail, ZERO))
+        if (
+            len(multi_tranche_pobs) >= 1
+            and multi_total > ZERO
+            and avail_total == multi_total
+            and all(v >= ZERO for v in tranche_avail)
+        ):
+            if len(multi_tranche_pobs) == 1:
+                tfc_tranche_by_pob[multi_tranche_pobs[0].id] = tranche_avail
+            else:
+                running_by_tranche = [ZERO for _ in tranche_avail]
+                for p_idx, p in enumerate(multi_tranche_pobs):
+                    is_last_pob = p_idx == len(multi_tranche_pobs) - 1
+                    slices: list[Decimal] = []
+                    pob_sum = ZERO
+                    for t, t_avail in enumerate(tranche_avail):
+                        is_last_tranche = t == len(tranche_avail) - 1
+                        if is_last_pob:
+                            amt = q2(t_avail - running_by_tranche[t])
+                        elif is_last_tranche:
+                            amt = q2(p.allocated_price - pob_sum)
+                        else:
+                            amt = q2(t_avail * p.allocated_price / multi_total)
+                        slices.append(amt)
+                        running_by_tranche[t] = q2(running_by_tranche[t] + amt)
+                        pob_sum = q2(pob_sum + amt)
+                    tfc_tranche_by_pob[p.id] = slices
+
     for alloc in allocated:
         if contract.amendment and contract.amendment.target_pob_id == alloc.id and amendment_treatment:
             am = contract.amendment
@@ -540,25 +591,14 @@ def run_asc606_engine(
             if alloc.recognition_pattern == "point_in_time":
                 rec_date = alloc.delivery_date or alloc.start_date
                 pob_schedules[alloc.id] = {month_key(rec_date): alloc.allocated_price}
-            elif (
-                tfc_enforced
-                and len(allocated) == 1
-                and len(sorted_milestones) >= 2
-                and q2(
-                    sum(
-                        (
-                            q2(b.amount - (b.partner_passthrough_amount if any_agent_passthrough_preview else ZERO))
-                            for b in sorted_milestones
-                        ),
-                        ZERO,
-                    )
-                )
-                == alloc.allocated_price
-            ):
+            elif alloc.id in tfc_tranche_by_pob:
                 # ASC 606-10-25-3 / 25-4: Enforceable rights do not extend across future unbilled ramp years
+                tranche_amounts = tfc_tranche_by_pob[alloc.id]
                 tranche_schedule: dict[str, Decimal] = {}
                 for idx, b in enumerate(sorted_milestones):
-                    rev_amt = q2(b.amount - (b.partner_passthrough_amount if any_agent_passthrough_preview else ZERO))
+                    rev_amt = tranche_amounts[idx]
+                    if rev_amt <= ZERO:
+                        continue
                     win_start = max(b.invoice_date, alloc.start_date)
                     win_end = (
                         sorted_milestones[idx + 1].invoice_date - timedelta(days=1)
