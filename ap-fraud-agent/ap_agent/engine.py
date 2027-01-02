@@ -1150,7 +1150,7 @@ def _run_ap_batch_pass(
                         f"remote cloud SaaS delivered to {st} (exempt under {'Cal. Rev. & Tax. Code § 6006 / CDTFA Reg. 1502' if st == 'CA' else f'{st} SaaS exemption'})"
                         if is_exempt_saas
                         else (
-                            f"dedicated IaaS compute delivered to {st} (exempt under {'MA DOR DD 13-12' if st == 'MA' else f'{st} IaaS rules'})"
+                            f"dedicated IaaS compute delivered to {st} (exempt under {'MA DOR Letter Ruling 12-8 / 830 CMR 64H.1.3(14)' if st == 'MA' else f'{st} IaaS rules'})"
                             if is_exempt_iaas
                             else f"shipment to {st} (ship-to state {st} imposes 0.00% general sales tax)"
                         )
