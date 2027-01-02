@@ -13,6 +13,12 @@ def generate_technical_memo(contract: ContractExtraction, result: Asc606Result) 
         "cumulative_catch_up": "Cumulative Catch-Up Adjustment (ASC 606-10-25-13(b))",
     }
 
+    term_months = max(
+        1,
+        (contract.contract_end.year - contract.contract_start.year) * 12
+        + (contract.contract_end.month - contract.contract_start.month)
+        + 1,
+    )
     lines: list[str] = [
         f"# ASC 606 Technical Accounting Memorandum",
         "",
@@ -48,13 +54,13 @@ def generate_technical_memo(contract: ContractExtraction, result: Asc606Result) 
             (
                 f"Executed Order Form / MSA with **{contract.customer_name}** dated {contract.execution_date.isoformat()} "
                 f"includes a {contract.termination_notice_days or 30}-day termination-for-convenience clause with pro-rata refund "
-                "and no substantive penalty. Under **ASC 606-10-25-3 / 25-4**, enforceable rights do not span the stated multi-year ramp; "
+                f"and no substantive penalty. Under **ASC 606-10-25-3 / 25-4**, enforceable rights do not span the stated {term_months}-month term; "
                 "revenue is capped per enforceable billing tranche ($0.00 Contract Asset), and prepaid balances beyond the notice window "
-                "represent refundable customer deposits (ASC 606-10-45-2 / 32-10)."
+                "represent refundable customer deposits (ASC 606-10-45-2 / 25-7 / 25-8)."
                 if result.tfc_enforced
                 else f"**GAAP HOLD (ASC 606-10-25-3 / 25-4):** Executed Order Form / MSA with **{contract.customer_name}** dated "
                 f"{contract.execution_date.isoformat()} contains an unresolved {contract.termination_notice_days or 30}-day "
-                "termination-for-convenience clause with pro-rata refund. This pro-forma schedule is strictly illustrative "
+                f"termination-for-convenience clause with pro-rata refund. This pro-forma {term_months}-month schedule is strictly illustrative "
                 "assuming Legal excises the TFC clause or adds a substantive penalty prior to posting."
             )
             if (contract.termination_for_convenience and contract.termination_refund_pro_rata)

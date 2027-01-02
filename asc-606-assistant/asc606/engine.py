@@ -180,12 +180,12 @@ def _collect_flags(
                 detail=(
                     f"Contract permits {notice} termination with pro-rata refund and no substantive penalty. "
                     "Cross-year straight-lining and 1260 Contract Asset are blocked ($0.00 Contract Asset); "
-                    "unearned prepaid fees beyond the notice window represent refundable deposits (ASC 606-10-45-2 / 32-10)."
+                    "unearned prepaid fees beyond the notice window represent refundable customer deposits (ASC 606-10-45-2 / 25-7 / 25-8)."
                     if tfc_enforced
                     else (
                         f"Contract permits {notice} termination"
                         + (" with pro-rata refund of prepaid fees. " if contract.termination_refund_pro_rata else ". ")
-                        + "GAAP Hold: pro-forma multi-year ramp assumes Legal excises TFC or adds a substantive termination penalty prior to posting."
+                        + "GAAP Hold: pro-forma full-term schedule assumes Legal excises TFC or adds a substantive termination penalty prior to posting."
                     )
                 ),
                 source_quote=contract.termination_quote,
@@ -445,11 +445,17 @@ def run_asc606_engine(
                 "straight-lining and 1260 Contract Asset; revenue capped per enforceable billing tranche ($0.00 Contract Asset)."
             )
         else:
+            term_months = max(
+                1,
+                (contract.contract_end.year - contract.contract_start.year) * 12
+                + (contract.contract_end.month - contract.contract_start.month)
+                + 1,
+            )
             gaap_hold_reasons.append(
                 f"Unresolved {notice_days}-day TFC with pro-rata refund (ASC 606-10-25-3)"
             )
             audit_trail.append(
-                "GAAP Hold (ASC 606-10-25-3): Controller selected Pro Forma 24-Mo Ramp illustrating 1260 Contract Asset "
+                f"GAAP Hold (ASC 606-10-25-3): Controller selected Pro Forma {term_months}-Mo schedule overriding TFC cap, "
                 "assuming TFC is excised or paired with a substantive termination penalty."
             )
 
@@ -463,6 +469,8 @@ def run_asc606_engine(
 
     # Precompute enforceable billing tranches for single- and multi-POB TFC ramp contracts (ASC 606-10-25-3)
     tfc_tranche_by_pob: dict[str, list[Decimal]] = {}
+    tfc_non_multi_by_pob: dict[str, list[tuple[int, Decimal]]] = {}
+    orig_tranche_by_pob: dict[str, int] = {}
     if tfc_enforced and len(sorted_milestones) >= 2 and not contract.amendment:
         tranche_rev = [
             q2(b.amount - (b.partner_passthrough_amount if any_agent_passthrough_preview else ZERO))
@@ -473,44 +481,93 @@ def run_asc606_engine(
             a for a in allocated if a.recognition_pattern == "over_time" and a.end_date >= second_date
         ]
         multi_ids = {a.id for a in multi_tranche_pobs}
-        tranche_avail = list(tranche_rev)
-        for other in allocated:
-            if other.id in multi_ids:
-                continue
+        non_multi_pobs = [a for a in allocated if a.id not in multi_ids]
+        non_multi_by_tranche: list[list[AllocatedObligation]] = [[] for _ in sorted_milestones]
+        for other in non_multi_pobs:
             anchor_date = other.delivery_date or other.start_date
             t_idx = 0
             for i, b in enumerate(sorted_milestones):
                 if b.invoice_date <= anchor_date:
                     t_idx = i
-            tranche_avail[t_idx] = q2(tranche_avail[t_idx] - other.allocated_price)
+            orig_tranche_by_pob[other.id] = t_idx
+            non_multi_by_tranche[t_idx].append(other)
+
+        total_tranche_rev = q2(sum(tranche_rev, ZERO))
+        total_allocated_all = q2(sum((a.allocated_price for a in allocated), ZERO))
         multi_total = q2(sum((a.allocated_price for a in multi_tranche_pobs), ZERO))
-        avail_total = q2(sum(tranche_avail, ZERO))
-        if (
-            len(multi_tranche_pobs) >= 1
-            and multi_total > ZERO
-            and avail_total == multi_total
-            and all(v >= ZERO for v in tranche_avail)
-        ):
-            if len(multi_tranche_pobs) == 1:
-                tfc_tranche_by_pob[multi_tranche_pobs[0].id] = tranche_avail
-            else:
-                running_by_tranche = [ZERO for _ in tranche_avail]
-                for p_idx, p in enumerate(multi_tranche_pobs):
-                    is_last_pob = p_idx == len(multi_tranche_pobs) - 1
-                    slices: list[Decimal] = []
-                    pob_sum = ZERO
-                    for t, t_avail in enumerate(tranche_avail):
-                        is_last_tranche = t == len(tranche_avail) - 1
-                        if is_last_pob:
-                            amt = q2(t_avail - running_by_tranche[t])
-                        elif is_last_tranche:
-                            amt = q2(p.allocated_price - pob_sum)
-                        else:
-                            amt = q2(t_avail * p.allocated_price / multi_total)
-                        slices.append(amt)
-                        running_by_tranche[t] = q2(running_by_tranche[t] + amt)
-                        pob_sum = q2(pob_sum + amt)
-                    tfc_tranche_by_pob[p.id] = slices
+
+        if total_tranche_rev == total_allocated_all and all(v >= ZERO for v in tranche_rev):
+            tranche_avail: list[Decimal] = []
+            carry_items: list[tuple[AllocatedObligation, Decimal]] = []
+            deferred_early = ZERO
+
+            for t in range(len(sorted_milestones)):
+                due_items: list[tuple[AllocatedObligation, Decimal]] = [
+                    *carry_items,
+                    *((pob, pob.allocated_price) for pob in non_multi_by_tranche[t]),
+                ]
+                due_sum = q2(sum((amt for _, amt in due_items), ZERO))
+                cap = tranche_rev[t]
+
+                if due_sum <= cap:
+                    for pob, amt in due_items:
+                        if amt > ZERO:
+                            tfc_non_multi_by_pob.setdefault(pob.id, []).append((t, amt))
+                    carry_items = []
+                    tranche_avail.append(q2(cap - due_sum))
+                else:
+                    next_carry: list[tuple[AllocatedObligation, Decimal]] = []
+                    assigned = ZERO
+                    for idx, (pob, amt) in enumerate(due_items):
+                        is_last = idx == len(due_items) - 1
+                        rec_now = (
+                            max(ZERO, q2(cap - assigned))
+                            if is_last
+                            else min(amt, q2(cap * amt / due_sum))
+                        )
+                        defer_amt = q2(amt - rec_now)
+                        assigned = q2(assigned + rec_now)
+                        if rec_now > ZERO:
+                            tfc_non_multi_by_pob.setdefault(pob.id, []).append((t, rec_now))
+                        if defer_amt > ZERO:
+                            next_carry.append((pob, defer_amt))
+                            deferred_early = q2(deferred_early + defer_amt)
+                    carry_items = next_carry
+                    tranche_avail.append(ZERO)
+
+            if deferred_early > ZERO:
+                audit_trail.append(
+                    f"ASC 606-10-25-3 enforceable billing cap deferred ${deferred_early:,.2f} of early-tranche "
+                    "allocation until subsequent enforceable milestone billing ($0.00 Contract Asset)."
+                )
+
+            avail_total = q2(sum(tranche_avail, ZERO))
+            if (
+                len(multi_tranche_pobs) >= 1
+                and multi_total > ZERO
+                and avail_total == multi_total
+                and all(v >= ZERO for v in tranche_avail)
+            ):
+                if len(multi_tranche_pobs) == 1:
+                    tfc_tranche_by_pob[multi_tranche_pobs[0].id] = tranche_avail
+                else:
+                    running_by_tranche = [ZERO for _ in tranche_avail]
+                    for p_idx, p in enumerate(multi_tranche_pobs):
+                        is_last_pob = p_idx == len(multi_tranche_pobs) - 1
+                        slices: list[Decimal] = []
+                        pob_sum = ZERO
+                        for t, t_avail in enumerate(tranche_avail):
+                            is_last_tranche = t == len(tranche_avail) - 1
+                            if is_last_pob:
+                                amt = q2(t_avail - running_by_tranche[t])
+                            elif is_last_tranche:
+                                amt = q2(p.allocated_price - pob_sum)
+                            else:
+                                amt = q2(t_avail * p.allocated_price / multi_total)
+                            slices.append(amt)
+                            running_by_tranche[t] = q2(running_by_tranche[t] + amt)
+                            pob_sum = q2(pob_sum + amt)
+                        tfc_tranche_by_pob[p.id] = slices
 
     for alloc in allocated:
         if contract.amendment and contract.amendment.target_pob_id == alloc.id and amendment_treatment:
@@ -588,7 +645,27 @@ def run_asc606_engine(
                 alloc.allocated_price = updated_total
                 alloc.end_date = am.new_end_date
         else:
-            if alloc.recognition_pattern == "point_in_time":
+            non_multi_slices = tfc_non_multi_by_pob.get(alloc.id)
+            if non_multi_slices and (
+                len(non_multi_slices) > 1 or non_multi_slices[0][0] != orig_tranche_by_pob.get(alloc.id, 0)
+            ):
+                split_sched: dict[str, Decimal] = {}
+                orig_t = orig_tranche_by_pob.get(alloc.id, 0)
+                for slice_t, slice_amt in non_multi_slices:
+                    if slice_t == orig_t:
+                        if alloc.recognition_pattern == "point_in_time":
+                            rec_date = alloc.delivery_date or alloc.start_date
+                            mk = month_key(rec_date)
+                            split_sched[mk] = q2(split_sched.get(mk, ZERO) + slice_amt)
+                        else:
+                            sub = prorate_amount(slice_amt, alloc.start_date, alloc.end_date, ov.proration_method)
+                            for k, v in sub.items():
+                                split_sched[k] = q2(split_sched.get(k, ZERO) + v)
+                    else:
+                        release_mk = month_key(sorted_milestones[slice_t].invoice_date)
+                        split_sched[release_mk] = q2(split_sched.get(release_mk, ZERO) + slice_amt)
+                pob_schedules[alloc.id] = split_sched
+            elif alloc.recognition_pattern == "point_in_time":
                 rec_date = alloc.delivery_date or alloc.start_date
                 pob_schedules[alloc.id] = {month_key(rec_date): alloc.allocated_price}
             elif alloc.id in tfc_tranche_by_pob:

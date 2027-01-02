@@ -224,3 +224,140 @@ def test_mid_month_amendment_daily_proration_ties_to_zero():
         assert res.tie_out.passed is True
         assert res.tie_out.revenue_variance == Decimal("0.00")
         assert res.tie_out.je_variance == Decimal("0.00")
+
+
+def test_multi_pob_tfc_ramp_enforces_zero_contract_asset():
+    from datetime import date
+    from asc606.models import BillingMilestone, ContractExtraction, PerformanceObligation
+
+    contract = ContractExtraction(
+        contract_id="multi-pob-tfc-ramp",
+        scenario_label="Multi-POB TFC Ramp",
+        customer_name="Acme Corp",
+        contract_title="24-Month SaaS + Hardware + Onboarding (30-Day TFC)",
+        execution_date=date(2025, 12, 20),
+        contract_start=date(2026, 1, 1),
+        contract_end=date(2027, 12, 31),
+        payment_terms="Annual upfront per tranche",
+        termination_for_convenience=True,
+        termination_notice_days=30,
+        termination_refund_pro_rata=True,
+        performance_obligations=[
+            PerformanceObligation(
+                id="saas",
+                name="Enterprise SaaS",
+                pob_type="saas",
+                distinct=True,
+                recognition_pattern="over_time",
+                contract_price=Decimal("150000.00"),
+                standalone_selling_price=Decimal("150000.00"),
+                start_date=date(2026, 1, 1),
+                end_date=date(2027, 12, 31),
+            ),
+            PerformanceObligation(
+                id="hardware",
+                name="Edge Hardware",
+                pob_type="hardware",
+                distinct=True,
+                recognition_pattern="point_in_time",
+                contract_price=Decimal("20000.00"),
+                standalone_selling_price=Decimal("20000.00"),
+                start_date=date(2026, 2, 1),
+                end_date=date(2026, 2, 1),
+                delivery_date=date(2026, 2, 1),
+            ),
+            PerformanceObligation(
+                id="onboarding",
+                name="Onboarding Services",
+                pob_type="services",
+                distinct=True,
+                recognition_pattern="over_time",
+                contract_price=Decimal("10000.00"),
+                standalone_selling_price=Decimal("10000.00"),
+                start_date=date(2026, 1, 1),
+                end_date=date(2026, 2, 15),
+            ),
+        ],
+        billing_schedule=[
+            BillingMilestone(invoice_date=date(2026, 1, 1), amount=Decimal("60000.00"), description="Year 1"),
+            BillingMilestone(invoice_date=date(2027, 1, 1), amount=Decimal("120000.00"), description="Year 2"),
+        ],
+    )
+    res = run_asc606_engine(contract, ControllerOverrides(proration_method="equal_monthly", enforce_tfc=True))
+    assert res.tfc_enforced is True
+    assert res.tie_out.passed is True
+    assert all(r.ending_contract_asset == Decimal("0.00") for r in res.waterfall)
+    # Year 1 total recognized must equal $60k enforceable billing ($20k HW + $10k Onboarding + $30k SaaS)
+    y1_rec = sum((r.total_recognized for r in res.waterfall if r.period.startswith("2026-")), Decimal("0.00"))
+    assert y1_rec == Decimal("60000.00")
+
+
+def test_multi_pob_tfc_low_year1_billing_caps_early_pobs_zero_contract_asset():
+    from datetime import date
+    from asc606.models import BillingMilestone, ContractExtraction, PerformanceObligation
+
+    contract = ContractExtraction(
+        contract_id="multi-pob-tfc-low-y1",
+        scenario_label="Multi-POB TFC Low Y1 Billing",
+        customer_name="Beta Corp",
+        contract_title="24-Month Under-Billed Y1 TFC Ramp",
+        execution_date=date(2025, 12, 20),
+        contract_start=date(2026, 1, 1),
+        contract_end=date(2027, 12, 31),
+        payment_terms="Annual upfront per tranche",
+        termination_for_convenience=True,
+        termination_notice_days=30,
+        termination_refund_pro_rata=True,
+        performance_obligations=[
+            PerformanceObligation(
+                id="saas",
+                name="Enterprise SaaS",
+                pob_type="saas",
+                distinct=True,
+                recognition_pattern="over_time",
+                contract_price=Decimal("145000.00"),
+                standalone_selling_price=Decimal("145000.00"),
+                start_date=date(2026, 1, 1),
+                end_date=date(2027, 12, 31),
+            ),
+            PerformanceObligation(
+                id="hardware",
+                name="Edge Hardware",
+                pob_type="hardware",
+                distinct=True,
+                recognition_pattern="point_in_time",
+                contract_price=Decimal("25000.00"),
+                standalone_selling_price=Decimal("25000.00"),
+                start_date=date(2026, 2, 1),
+                end_date=date(2026, 2, 1),
+                delivery_date=date(2026, 2, 1),
+            ),
+            PerformanceObligation(
+                id="onboarding",
+                name="Onboarding Services",
+                pob_type="services",
+                distinct=True,
+                recognition_pattern="over_time",
+                contract_price=Decimal("10000.00"),
+                standalone_selling_price=Decimal("10000.00"),
+                start_date=date(2026, 1, 1),
+                end_date=date(2026, 2, 15),
+            ),
+        ],
+        billing_schedule=[
+            BillingMilestone(invoice_date=date(2026, 1, 1), amount=Decimal("20000.00"), description="Year 1"),
+            BillingMilestone(invoice_date=date(2027, 1, 1), amount=Decimal("160000.00"), description="Year 2"),
+        ],
+    )
+    res = run_asc606_engine(contract, ControllerOverrides(proration_method="equal_monthly", enforce_tfc=True))
+    assert res.tfc_enforced is True
+    assert res.tie_out.passed is True
+    assert res.tie_out.revenue_variance == Decimal("0.00")
+    assert res.tie_out.je_variance == Decimal("0.00")
+    assert all(r.ending_contract_asset == Decimal("0.00") for r in res.waterfall)
+    y1_rec = sum((r.total_recognized for r in res.waterfall if r.period.startswith("2026-")), Decimal("0.00"))
+    assert y1_rec == Decimal("20000.00")
+    assert any("deferred" in line.lower() for line in res.audit_trail)
+    memo = generate_technical_memo(contract, res)
+    assert "25-7 / 25-8" in memo
+    assert "32-10" not in memo
